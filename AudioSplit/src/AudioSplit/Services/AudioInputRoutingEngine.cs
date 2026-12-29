@@ -279,14 +279,14 @@ public sealed class AudioInputRoutingEngine : IDisposable
                     }
                 }
 
-                int latency = Math.Max(requestedLatency, (int)Math.Ceiling(minPeriodMs));
-                double targetFillMs = Math.Max(8.0, latency * 1.15);
-                double maxTrimMs = Math.Max(targetFillMs * 3.5, 45.0);
+                int latency = Math.Max(requestedLatency, (int)Math.Ceiling(Math.Max(minPeriodMs, 10.0)));
+                double targetFillMs = Math.Max(30.0, latency * 1.45);
+                double maxTrimMs = Math.Max(targetFillMs * 4.5, 180.0);
                 var buffer = new BufferedWaveProvider(pipeline.CaptureFormat)
                 {
-                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(140, latency * 5)),
+                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(400, latency * 8)),
                     DiscardOnBufferOverflow = true,
-                    ReadFully = true
+                    ReadFully = false
                 };
 
                 ISampleProvider chain = buffer.ToSampleProvider();
@@ -301,7 +301,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
                     outputMixFormat.SampleRate,
                     targetFillMs,
                     allowLoopbackSilence: false,
-                    deadbandMs: 0.5,
+                    deadbandMs: 1.2,
                     maxOverflowTrimMs: maxTrimMs);
 
                 var processor = new GainLimiterMeterSampleProvider(resampler, route.IsFeedbackWarning);
@@ -498,7 +498,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
         if (captureDevice is null)
             throw new InvalidOperationException($"Input device '{inputDeviceName}' is unavailable.");
 
-        int latency = Math.Clamp(TargetLatencyMs, 5, 120);
+        int latency = Math.Clamp(TargetLatencyMs, 20, 120);
         WasapiCapture? capture = null;
 
         try
@@ -564,9 +564,10 @@ public sealed class AudioInputRoutingEngine : IDisposable
 
     private static WasapiOut CreateWasapiOut(MMDevice outputDevice, int latencyMs)
     {
+        int safeEventLatency = Math.Max(30, latencyMs);
         try
         {
-            return new WasapiOut(outputDevice, AudioClientShareMode.Shared, useEventSync: true, latency: latencyMs);
+            return new WasapiOut(outputDevice, AudioClientShareMode.Shared, useEventSync: true, latency: safeEventLatency);
         }
         catch
         {

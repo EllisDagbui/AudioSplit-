@@ -18,7 +18,14 @@ public sealed class OutputSplitRoute : ObservableObject
     private float _trebleDb;
     private float _balance;
     private bool _isEqExpanded;
+    private bool _isLatencyExpanded;
     private bool _isVirtualHub;
+    private DeviceTransportKind _transportKind = DeviceTransportKind.Wired;
+    private int? _customBufferMs;
+    private bool _useExclusiveMode;
+    private int _calibratedDelayMs;
+    private int _autoAlignDelayMs;
+    private string _activeModeLabel = "Shared";
     private float _peakLevel;
     private float _peakLeft;
     private float _peakRight;
@@ -73,6 +80,182 @@ public sealed class OutputSplitRoute : ObservableObject
     public bool IsAppSource => SourceKind == SplitSourceKind.App;
 
     public Action<OutputSplitRoute>? SettingsChanged { get; set; }
+    public Action<OutputSplitRoute, bool>? LatencyProfileChanged { get; set; }
+
+    public DeviceTransportKind TransportKind
+    {
+        get => _transportKind;
+        set
+        {
+            if (SetProperty(ref _transportKind, value))
+            {
+                OnPropertyChanged(nameof(IsBluetooth));
+                OnPropertyChanged(nameof(IsBluetoothHandsFree));
+                OnPropertyChanged(nameof(SupportsExclusiveMode));
+                OnPropertyChanged(nameof(TransportBadge));
+                OnPropertyChanged(nameof(ExclusiveModeTooltip));
+                OnPropertyChanged(nameof(BufferOverrideOptions));
+            }
+        }
+    }
+
+    public bool IsBluetooth =>
+        _transportKind is DeviceTransportKind.BluetoothA2dp or DeviceTransportKind.BluetoothHandsFree;
+
+    public bool IsBluetoothHandsFree =>
+        _transportKind == DeviceTransportKind.BluetoothHandsFree;
+
+    public bool SupportsExclusiveMode =>
+        _transportKind == DeviceTransportKind.Wired;
+
+    public string TransportBadge => _transportKind switch
+    {
+        DeviceTransportKind.BluetoothA2dp => "BT",
+        DeviceTransportKind.BluetoothHandsFree => "BT HFP",
+        DeviceTransportKind.VirtualHub => "HUB",
+        _ => "WIRED"
+    };
+
+    public string ExclusiveModeTooltip => _transportKind switch
+    {
+        DeviceTransportKind.BluetoothA2dp =>
+            "Windows Bluetooth A2DP requires Shared Mode; Exclusive Mode is unavailable for wireless headsets.",
+        DeviceTransportKind.BluetoothHandsFree =>
+            "Bluetooth Hands-Free (HFP) uses low-bandwidth mono voice quality. Switch to the stereo BT endpoint if available.",
+        DeviceTransportKind.VirtualHub =>
+            "Virtual cables run in Shared Mode to accept Windows audio.",
+        _ =>
+            "Bypass the Windows shared mixer (~10–25 ms lower latency on wired/USB DACs). Falls back to Shared if busy."
+    };
+
+    public IReadOnlyList<BufferChoiceOption> BufferOverrideOptions => IsBluetooth
+        ? BluetoothBufferChoices
+        : WiredBufferChoices;
+
+    private static readonly BufferChoiceOption[] WiredBufferChoices =
+    {
+        new(null, "Auto (Global)"),
+        new(10, "10 ms"),
+        new(20, "20 ms"),
+        new(30, "30 ms"),
+        new(40, "40 ms"),
+        new(60, "60 ms"),
+        new(80, "80 ms")
+    };
+
+    private static readonly BufferChoiceOption[] BluetoothBufferChoices =
+    {
+        new(null, "Auto (Global)"),
+        new(30, "30 ms"),
+        new(40, "40 ms"),
+        new(60, "60 ms"),
+        new(80, "80 ms"),
+        new(120, "120 ms"),
+        new(160, "160 ms")
+    };
+
+    public int? CustomBufferMs
+    {
+        get => _customBufferMs;
+        set
+        {
+            if (SetProperty(ref _customBufferMs, value))
+            {
+                OnPropertyChanged(nameof(LatencyBadgeText));
+                LatencyProfileChanged?.Invoke(this, true);
+            }
+        }
+    }
+
+    public bool UseExclusiveMode
+    {
+        get => _useExclusiveMode;
+        set
+        {
+            bool effective = value && SupportsExclusiveMode;
+            if (SetProperty(ref _useExclusiveMode, effective))
+            {
+                OnPropertyChanged(nameof(LatencyBadgeText));
+                LatencyProfileChanged?.Invoke(this, true);
+            }
+        }
+    }
+
+    public int CalibratedDelayMs
+    {
+        get => _calibratedDelayMs;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, 400);
+            if (SetProperty(ref _calibratedDelayMs, clamped))
+            {
+                OnPropertyChanged(nameof(HasCalibration));
+                OnPropertyChanged(nameof(LatencyBadgeText));
+                LatencyProfileChanged?.Invoke(this, false);
+            }
+        }
+    }
+
+    public bool HasCalibration => _calibratedDelayMs > 0;
+
+    public int AutoAlignDelayMs
+    {
+        get => _autoAlignDelayMs;
+        set
+        {
+            if (SetProperty(ref _autoAlignDelayMs, Math.Max(0, value)))
+                OnPropertyChanged(nameof(AutoAlignSummary));
+        }
+    }
+
+    public string AutoAlignSummary => _autoAlignDelayMs > 0
+        ? $"Auto-align +{_autoAlignDelayMs} ms"
+        : "Auto-align 0 ms (solo / reference)";
+
+    public string ActiveModeLabel
+    {
+        get => _activeModeLabel;
+        set
+        {
+            if (SetProperty(ref _activeModeLabel, value))
+                OnPropertyChanged(nameof(LatencyBadgeText));
+        }
+    }
+
+    public bool IsLatencyExpanded
+    {
+        get => _isLatencyExpanded;
+        set => SetProperty(ref _isLatencyExpanded, value);
+    }
+
+    public string LatencyBadgeText
+    {
+        get
+        {
+            string buf = _customBufferMs.HasValue ? $"{_customBufferMs.Value} ms" : "Auto";
+            string mode = _useExclusiveMode && SupportsExclusiveMode ? "Excl" : "Shared";
+            return _calibratedDelayMs > 0
+                ? $"{buf} · {mode} · Lag {_calibratedDelayMs} ms"
+                : $"{buf} · {mode}";
+        }
+    }
+
+    public void SetLatencyProfileSilent(int? customBufferMs, bool useExclusiveMode, int calibratedDelayMs)
+    {
+        if (SetProperty(ref _customBufferMs, customBufferMs, nameof(CustomBufferMs)))
+            OnPropertyChanged(nameof(LatencyBadgeText));
+
+        bool clampedExclusive = useExclusiveMode && SupportsExclusiveMode;
+        if (SetProperty(ref _useExclusiveMode, clampedExclusive, nameof(UseExclusiveMode)))
+            OnPropertyChanged(nameof(LatencyBadgeText));
+
+        int clampedLag = Math.Clamp(calibratedDelayMs, 0, 400);
+        if (SetProperty(ref _calibratedDelayMs, clampedLag, nameof(CalibratedDelayMs)))
+        {
+            OnPropertyChanged(nameof(HasCalibration));
+            OnPropertyChanged(nameof(LatencyBadgeText));
+        }
+    }
 
     public float Volume
     {
@@ -321,4 +504,9 @@ public sealed class SplitTargetSelectionItem : ObservableObject
                 IsSelected = false;
         }
     }
+}
+
+public sealed record BufferChoiceOption(int? Value, string Label)
+{
+    public override string ToString() => Label;
 }

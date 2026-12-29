@@ -128,14 +128,24 @@
                                    Foreground="{StaticResource TextMutedBrush}"
                                    Margin="0,0,0,8" />
 
-                        <DockPanel Margin="0,0,0,8">
-                            <TextBlock Text="Buffer Latency" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <DockPanel Margin="0,0,0,7">
+                            <TextBlock Text="Wired Buffer" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
                             <ComboBox DockPanel.Dock="Right"
                                       Width="82"
                                       ItemsSource="{Binding LatencyOptions}"
-                                      SelectedItem="{Binding SelectedLatencyMs, Mode=TwoWay}"
+                                      SelectedItem="{Binding SelectedWiredLatencyMs, Mode=TwoWay}"
                                       ItemStringFormat="{}{0} ms"
-                                      ToolTip="Lower values reduce delay between outputs (5–15 ms ultra-low). Each device automatically uses the lowest period its Windows driver supports." />
+                                      ToolTip="Default buffer for wired speakers, headphones, and USB DACs (30 ms recommended; 10–20 ms ultra-low)." />
+                        </DockPanel>
+
+                        <DockPanel Margin="0,0,0,9">
+                            <TextBlock Text="Bluetooth Buffer" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <ComboBox DockPanel.Dock="Right"
+                                      Width="82"
+                                      ItemsSource="{Binding BluetoothLatencyOptions}"
+                                      SelectedItem="{Binding SelectedBluetoothLatencyMs, Mode=TwoWay}"
+                                      ItemStringFormat="{}{0} ms"
+                                      ToolTip="Default buffer for Bluetooth headsets/speakers (60 ms crack-free default; lower to 30–40 ms on aptX/LC3 or override per device)." />
                         </DockPanel>
 
                         <CheckBox IsChecked="{Binding FeedbackGuardEnabled, Mode=TwoWay}"

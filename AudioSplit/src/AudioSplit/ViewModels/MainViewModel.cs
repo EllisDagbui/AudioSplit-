@@ -39,7 +39,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _newSplitGroupName = string.Empty;
     private string? _errorBannerMessage;
     private string? _infoBannerMessage;
-    private int _selectedLatencyMs = 20;
+    private int _selectedWiredLatencyMs = 30;
+    private int _selectedBluetoothLatencyMs = 60;
+    private Dictionary<string, DeviceLatencyProfile> _deviceLatencyProfiles = new(StringComparer.OrdinalIgnoreCase);
     private bool _feedbackGuardEnabled = true;
     private bool _autoAlignOutputs = true;
     private float _masterVolume = 1.0f;
@@ -70,7 +72,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<OutputChoiceOption> AppOutputOptions { get; } = new();
     public ObservableCollection<string> DeviceActivityLog { get; } = new();
 
-    public IReadOnlyList<int> LatencyOptions { get; } = new[] { 5, 10, 15, 20, 30, 40, 60, 80, 120 };
+    public IReadOnlyList<int> LatencyOptions { get; } = new[] { 10, 20, 30, 40, 60, 80 };
+    public IReadOnlyList<int> BluetoothLatencyOptions { get; } = new[] { 30, 40, 60, 80, 120, 160 };
 
     public event Action? TrayStateChanged;
 
@@ -320,14 +323,46 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public int SelectedLatencyMs
     {
-        get => _selectedLatencyMs;
+        get => _selectedWiredLatencyMs;
+        set => SelectedWiredLatencyMs = value;
+    }
+
+    public int SelectedWiredLatencyMs
+    {
+        get => _selectedWiredLatencyMs;
         set
         {
-            if (SetProperty(ref _selectedLatencyMs, value))
+            if (SetProperty(ref _selectedWiredLatencyMs, value))
             {
+                OnPropertyChanged(nameof(SelectedLatencyMs));
                 _routingEngine.TargetLatencyMs = value;
                 _outputSplitterEngine.TargetLatencyMs = value;
                 ScheduleSave();
+                _workQueue.Enqueue(() =>
+                {
+                    _outputSplitterEngine.RestartActiveRoutesForTransport(isBluetooth: false, out string? err);
+                    if (err is not null)
+                        _dispatcher.BeginInvoke(() => ErrorBannerMessage = err);
+                });
+            }
+        }
+    }
+
+    public int SelectedBluetoothLatencyMs
+    {
+        get => _selectedBluetoothLatencyMs;
+        set
+        {
+            if (SetProperty(ref _selectedBluetoothLatencyMs, value))
+            {
+                _outputSplitterEngine.TargetBluetoothLatencyMs = value;
+                ScheduleSave();
+                _workQueue.Enqueue(() =>
+                {
+                    _outputSplitterEngine.RestartActiveRoutesForTransport(isBluetooth: true, out string? err);
+                    if (err is not null)
+                        _dispatcher.BeginInvoke(() => ErrorBannerMessage = err);
+                });
             }
         }
     }
@@ -385,6 +420,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ICommand RemoveSplitRouteCommand { get; }
     public ICommand ToggleSplitEqCommand { get; }
     public ICommand ResetSplitEqCommand { get; }
+    public ICommand ToggleSplitLatencyCommand { get; }
+    public ICommand ResetDeviceCalibrationCommand { get; }
+    public ICommand OpenLagCalibratorCommand { get; }
     public ICommand ResyncSplitRoutesCommand { get; }
     public ICommand StopAllSplitRoutesCommand { get; }
     public ICommand ToggleMasterMuteCommand { get; }
@@ -456,6 +494,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RemoveSplitRouteCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) RemoveSplitRoute(s); });
         ToggleSplitEqCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) s.IsEqExpanded = !s.IsEqExpanded; });
         ResetSplitEqCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) s.ResetEqAndBalance(); });
+        ToggleSplitLatencyCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) s.IsLatencyExpanded = !s.IsLatencyExpanded; });
+        ResetDeviceCalibrationCommand = new RelayCommand(p =>
+        {
+            if (p is OutputSplitRoute s)
+                s.CalibratedDelayMs = 0;
+            else if (p is AudioDeviceInfo d)
+                ApplyCalibratedDeviceDelay(d.Id, 0);
+        });
+        OpenLagCalibratorCommand = new RelayCommand(OpenLagCalibrator);
         ResyncSplitRoutesCommand = new RelayCommand(ResyncSplitRoutes, () => OutputSplitRoutes.Any(s => s.IsActive));
         StopAllSplitRoutesCommand = new RelayCommand(StopAllSplitRoutes, () => OutputSplitRoutes.Any(s => s.IsActive));
         ToggleMasterMuteCommand = new RelayCommand(() => MasterMuted = !MasterMuted);
@@ -486,7 +533,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void Initialize()
     {
         AppSettingsConfig config = _persistenceService.Load();
-        _selectedLatencyMs = LatencyOptions.Contains(config.LatencyMs) ? config.LatencyMs : 20;
+        int migratedWired = config.LatencyMs.HasValue && LatencyOptions.Contains(config.LatencyMs.Value)
+            ? config.LatencyMs.Value
+            : config.WiredLatencyMs;
+        _selectedWiredLatencyMs = LatencyOptions.Contains(migratedWired) ? migratedWired : 30;
+        _selectedBluetoothLatencyMs = BluetoothLatencyOptions.Contains(config.BluetoothLatencyMs)
+            ? config.BluetoothLatencyMs
+            : 60;
+        _deviceLatencyProfiles = config.DeviceLatencyProfiles is not null
+            ? new Dictionary<string, DeviceLatencyProfile>(config.DeviceLatencyProfiles, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, DeviceLatencyProfile>(StringComparer.OrdinalIgnoreCase);
+
         _feedbackGuardEnabled = config.FeedbackGuardEnabled;
         _autoAlignOutputs = config.AutoAlignOutputs;
         _masterVolume = Math.Clamp(config.MasterVolume, 0f, 1.5f);
@@ -496,14 +553,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _virtualHubDeviceId = config.VirtualHubDeviceId;
         _previousDefaultOutputDeviceId = config.PreviousDefaultOutputDeviceId;
 
-        _routingEngine.TargetLatencyMs = _selectedLatencyMs;
-        _outputSplitterEngine.TargetLatencyMs = _selectedLatencyMs;
+        _routingEngine.TargetLatencyMs = _selectedWiredLatencyMs;
+        _outputSplitterEngine.TargetLatencyMs = _selectedWiredLatencyMs;
+        _outputSplitterEngine.TargetBluetoothLatencyMs = _selectedBluetoothLatencyMs;
         _outputSplitterEngine.AutoAlignEnabled = _autoAlignOutputs;
         _routingEngine.FeedbackGuardEnabled = _feedbackGuardEnabled;
         _outputSplitterEngine.MasterVolume = _masterVolume;
         _outputSplitterEngine.MasterMuted = _masterMuted;
 
         OnPropertyChanged(nameof(SelectedLatencyMs));
+        OnPropertyChanged(nameof(SelectedWiredLatencyMs));
+        OnPropertyChanged(nameof(SelectedBluetoothLatencyMs));
         OnPropertyChanged(nameof(FeedbackGuardEnabled));
         OnPropertyChanged(nameof(AutoAlignOutputs));
         OnPropertyChanged(nameof(MasterVolume));
@@ -878,15 +938,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (existingById.TryGetValue(src.Id, out AudioDeviceInfo? existing))
             {
                 existing.FriendlyName = src.FriendlyName;
+                existing.EnumeratorName = src.EnumeratorName;
+                existing.TransportKind = src.TransportKind;
                 existing.IsDefaultConsole = src.IsDefaultConsole;
                 existing.IsDefaultCommunications = src.IsDefaultCommunications;
                 existing.SampleRate = src.SampleRate;
                 existing.Channels = src.Channels;
+                if (_deviceLatencyProfiles.TryGetValue(src.Id, out var prof))
+                    existing.CalibratedDelayMs = prof.CalibratedDelayMs;
                 if (volumes.TryGetValue(src.Id, out var v))
                     existing.SetEndpointStateSilent(v.Volume, v.Muted);
             }
             else
             {
+                if (_deviceLatencyProfiles.TryGetValue(src.Id, out var prof))
+                    src.CalibratedDelayMs = prof.CalibratedDelayMs;
                 if (volumes.TryGetValue(src.Id, out var v))
                     src.SetEndpointStateSilent(v.Volume, v.Muted);
                 src.EndpointVolumeChangedByUser = OnDeviceEndpointVolumeChangedByUser;
@@ -1312,7 +1378,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         float balance,
         bool isVirtualHub)
     {
-        return new OutputSplitRoute
+        var route = new OutputSplitRoute
         {
             SourceKind = sourceKind,
             SourceDeviceId = sourceDeviceId,
@@ -1322,6 +1388,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SourceExecutablePath = executablePath,
             TargetDeviceId = target.Id,
             TargetDeviceName = target.FriendlyName,
+            TransportKind = target.TransportKind,
             Volume = volume,
             IsMuted = muted,
             DelayMs = delayMs,
@@ -1338,6 +1405,118 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 ScheduleSave();
             }
         };
+
+        if (_deviceLatencyProfiles.TryGetValue(target.Id, out DeviceLatencyProfile? profile))
+            route.SetLatencyProfileSilent(profile.CustomBufferMs, profile.UseExclusiveMode, profile.CalibratedDelayMs);
+
+        route.LatencyProfileChanged = OnSplitLatencyProfileChanged;
+        return route;
+    }
+
+    private void OnSplitLatencyProfileChanged(OutputSplitRoute route, bool requiresRestart)
+    {
+        UpsertDeviceProfile(route.TargetDeviceId, route.CustomBufferMs, route.UseExclusiveMode, route.CalibratedDelayMs);
+
+        // Keep sibling routes targeting the exact same physical endpoint in sync.
+        foreach (OutputSplitRoute other in OutputSplitRoutes)
+        {
+            if (!ReferenceEquals(other, route) &&
+                string.Equals(other.TargetDeviceId, route.TargetDeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                other.SetLatencyProfileSilent(route.CustomBufferMs, route.UseExclusiveMode, route.CalibratedDelayMs);
+            }
+        }
+
+        AudioDeviceInfo? dev = OutputDevices.FirstOrDefault(d =>
+            string.Equals(d.Id, route.TargetDeviceId, StringComparison.OrdinalIgnoreCase));
+        if (dev is not null)
+            dev.CalibratedDelayMs = route.CalibratedDelayMs;
+
+        ScheduleSave();
+
+        if (requiresRestart)
+        {
+            _workQueue.Enqueue(() =>
+            {
+                if (!_outputSplitterEngine.RestartRouteIfActive(route, out string? err) && err is not null)
+                    _dispatcher.BeginInvoke(() => ErrorBannerMessage = err);
+            });
+        }
+        else
+        {
+            _outputSplitterEngine.RecalculateAutoAlign();
+        }
+    }
+
+    private void UpsertDeviceProfile(string deviceId, int? customBufferMs, bool useExclusiveMode, int calibratedDelayMs)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
+
+        var profile = new DeviceLatencyProfile
+        {
+            CustomBufferMs = customBufferMs,
+            UseExclusiveMode = useExclusiveMode,
+            CalibratedDelayMs = Math.Clamp(calibratedDelayMs, 0, 400)
+        };
+
+        if (profile.IsDefault)
+            _deviceLatencyProfiles.Remove(deviceId);
+        else
+            _deviceLatencyProfiles[deviceId] = profile;
+    }
+
+    public void ApplyCalibratedDeviceDelay(string targetDeviceId, int measuredDelayMs)
+    {
+        int clamped = Math.Clamp(measuredDelayMs, 0, 400);
+        _deviceLatencyProfiles.TryGetValue(targetDeviceId, out DeviceLatencyProfile? existing);
+        int? customBuf = existing?.CustomBufferMs;
+        bool useExcl = existing?.UseExclusiveMode ?? false;
+
+        UpsertDeviceProfile(targetDeviceId, customBuf, useExcl, clamped);
+
+        AudioDeviceInfo? dev = OutputDevices.FirstOrDefault(d =>
+            string.Equals(d.Id, targetDeviceId, StringComparison.OrdinalIgnoreCase));
+        if (dev is not null)
+            dev.CalibratedDelayMs = clamped;
+
+        foreach (OutputSplitRoute route in OutputSplitRoutes)
+        {
+            if (string.Equals(route.TargetDeviceId, targetDeviceId, StringComparison.OrdinalIgnoreCase))
+                route.SetLatencyProfileSilent(route.CustomBufferMs, route.UseExclusiveMode, clamped);
+        }
+
+        _outputSplitterEngine.RecalculateAutoAlign();
+        ScheduleSave();
+
+        string label = dev?.FriendlyName ?? targetDeviceId;
+        InfoBannerMessage = clamped > 0
+            ? $"Saved {clamped} ms calibrated lag for '{label}'. Auto-align updated across active splits."
+            : $"Cleared calibrated lag for '{label}'.";
+        AppendLog($"Calibrated wireless lag for '{label}': {clamped} ms.");
+    }
+
+    private void OpenLagCalibrator(object? parameter)
+    {
+        string? preselectId = parameter switch
+        {
+            OutputSplitRoute r => r.TargetDeviceId,
+            AudioDeviceInfo d => d.Id,
+            _ => OutputSplitRoutes.FirstOrDefault(r => r.IsBluetooth)?.TargetDeviceId
+        };
+
+        var vm = new LagCalibratorViewModel(
+            _deviceService,
+            OutputDevices,
+            InputDevices,
+            preselectId,
+            ApplyCalibratedDeviceDelay,
+            _dispatcher);
+
+        var win = new Views.LagCalibratorWindow(vm)
+        {
+            Owner = System.Windows.Application.Current?.MainWindow
+        };
+        win.ShowDialog();
     }
 
     private void SyncAppSplitRouteProcessIds()
@@ -1766,7 +1945,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private AppSettingsConfig BuildConfigSnapshot() => new()
     {
-        LatencyMs = _selectedLatencyMs,
+        LatencyMs = null,
+        WiredLatencyMs = _selectedWiredLatencyMs,
+        BluetoothLatencyMs = _selectedBluetoothLatencyMs,
+        DeviceLatencyProfiles = new Dictionary<string, DeviceLatencyProfile>(_deviceLatencyProfiles, StringComparer.OrdinalIgnoreCase),
         FeedbackGuardEnabled = _feedbackGuardEnabled,
         AutoAlignOutputs = _autoAlignOutputs,
         MasterVolume = _masterVolume,

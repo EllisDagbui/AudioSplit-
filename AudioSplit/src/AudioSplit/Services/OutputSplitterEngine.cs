@@ -28,12 +28,28 @@ public sealed class OutputSplitterEngine : IDisposable
         void Start();
     }
 
+    /// <summary>
+    /// Low-latency WASAPI loopback capture subclassing WasapiCapture so we override the
+    /// default NAudio WasapiLoopbackCapture 100 ms buffer / 50 ms Thread.Sleep burst behavior.
+    /// Prefers event-driven loopback (Windows 10 1703+) with automatic 10 ms polling fallback.
+    /// </summary>
+    private sealed class LowLatencyLoopbackCapture : WasapiCapture
+    {
+        public LowLatencyLoopbackCapture(MMDevice device, bool useEventSync, int bufferMs)
+            : base(device, useEventSync, bufferMs)
+        {
+        }
+
+        protected override AudioClientStreamFlags GetAudioClientStreamFlags()
+            => AudioClientStreamFlags.Loopback;
+    }
+
     private sealed class DeviceLoopbackSource : ILoopbackSource
     {
         private readonly MMDevice _captureDevice;
-        private readonly WasapiLoopbackCapture _capture;
-        private EventHandler<WaveInEventArgs>? _dataHandler;
-        private EventHandler<StoppedEventArgs>? _stoppedHandler;
+        private WasapiCapture _capture;
+        private readonly EventHandler<WaveInEventArgs> _dataHandler;
+        private readonly EventHandler<StoppedEventArgs> _stoppedHandler;
         private bool _stopping;
 
         public WaveFormat WaveFormat => _capture.WaveFormat;
@@ -43,8 +59,6 @@ public sealed class OutputSplitterEngine : IDisposable
         public DeviceLoopbackSource(MMDevice captureDevice)
         {
             _captureDevice = captureDevice;
-            _capture = new WasapiLoopbackCapture(captureDevice);
-
             _dataHandler = (_, e) =>
             {
                 if (!_stopping && e.BytesRecorded > 0)
@@ -56,22 +70,58 @@ public sealed class OutputSplitterEngine : IDisposable
                     CaptureError?.Invoke(e.Exception);
             };
 
-            _capture.DataAvailable += _dataHandler;
-            _capture.RecordingStopped += _stoppedHandler;
+            _capture = CreateAndAttach(
+                () => new LowLatencyLoopbackCapture(captureDevice, useEventSync: true, bufferMs: 20));
         }
 
-        public void Start() => _capture.StartRecording();
+        public void Start()
+        {
+            try
+            {
+                _capture.StartRecording();
+                return;
+            }
+            catch
+            {
+                DetachAndDisposeCurrent();
+            }
+
+            try
+            {
+                _capture = CreateAndAttach(
+                    () => new LowLatencyLoopbackCapture(_captureDevice, useEventSync: false, bufferMs: 20));
+                _capture.StartRecording();
+                return;
+            }
+            catch
+            {
+                DetachAndDisposeCurrent();
+            }
+
+            _capture = CreateAndAttach(() => new WasapiLoopbackCapture(_captureDevice));
+            _capture.StartRecording();
+        }
+
+        private WasapiCapture CreateAndAttach(Func<WasapiCapture> factory)
+        {
+            WasapiCapture cap = factory();
+            cap.DataAvailable += _dataHandler;
+            cap.RecordingStopped += _stoppedHandler;
+            return cap;
+        }
+
+        private void DetachAndDisposeCurrent()
+        {
+            try { _capture.DataAvailable -= _dataHandler; } catch { }
+            try { _capture.RecordingStopped -= _stoppedHandler; } catch { }
+            try { _capture.StopRecording(); } catch { }
+            try { _capture.Dispose(); } catch { }
+        }
 
         public void Dispose()
         {
             _stopping = true;
-            if (_dataHandler is not null)
-                _capture.DataAvailable -= _dataHandler;
-            if (_stoppedHandler is not null)
-                _capture.RecordingStopped -= _stoppedHandler;
-
-            try { _capture.StopRecording(); } catch { }
-            try { _capture.Dispose(); } catch { }
+            DetachAndDisposeCurrent();
             try { _captureDevice.Dispose(); } catch { }
         }
     }
@@ -165,6 +215,7 @@ public sealed class OutputSplitterEngine : IDisposable
         public required int TargetSampleRate { get; init; }
         public required double DevicePeriodMs { get; init; }
         public required int EffectiveLatencyMs { get; init; }
+        public required string ActiveModeLabel { get; init; }
         public int AutoAlignDelayMs { get; set; }
         public EventHandler<StoppedEventArgs>? PlaybackStoppedHandler { get; set; }
         public int DisposedFlag;
@@ -306,7 +357,11 @@ public sealed class OutputSplitterEngine : IDisposable
 
         private EqBundle _eq = EqBundle.Bypass;
         private int _delayWriteFrame;
+        private int _activeDelayFrames;
+        private int _prevDelayFrames;
         private int _targetDelayFrames;
+        private int _delayFadePos = 128;
+        private const int DelayFadeFrames = 128; // ~2.6 ms click-free crossfade
         private int _clearDelayFlag;
 
         private float _branchGain = 1.0f;
@@ -315,6 +370,8 @@ public sealed class OutputSplitterEngine : IDisposable
         private int _masterMuted;
         private float _balance;
         private float _currentGain = 1.0f;
+        private float _currentLeftScale = 1.0f;
+        private float _currentRightScale = 1.0f;
 
         private float _peakLeft;
         private float _peakRight;
@@ -326,7 +383,7 @@ public sealed class OutputSplitterEngine : IDisposable
             _source = source;
             _channels = Math.Max(1, source.WaveFormat.Channels);
             _sampleRate = Math.Max(8000, source.WaveFormat.SampleRate);
-            _delayCapacityFrames = (int)Math.Ceiling(_sampleRate * 0.45) + 1;
+            _delayCapacityFrames = (int)Math.Ceiling(_sampleRate * 0.55) + 1;
             _delayBuffer = new float[_delayCapacityFrames * _channels];
 
             _lowZ1 = new float[_channels];
@@ -350,7 +407,7 @@ public sealed class OutputSplitterEngine : IDisposable
             Volatile.Write(ref _branchMuted, muted ? 1 : 0);
             Volatile.Write(ref _balance, Math.Clamp(balance, -1f, 1f));
 
-            int clampedMs = Math.Clamp(totalDelayMs, 0, 400);
+            int clampedMs = Math.Clamp(totalDelayMs, 0, 500);
             int frames = (int)Math.Round(clampedMs * _sampleRate / 1000.0);
             Volatile.Write(ref _targetDelayFrames, Math.Clamp(frames, 0, _delayCapacityFrames - 1));
 
@@ -403,6 +460,9 @@ public sealed class OutputSplitterEngine : IDisposable
                 Array.Clear(_highZ1);
                 Array.Clear(_highZ2);
                 _delayWriteFrame = 0;
+                _activeDelayFrames = Volatile.Read(ref _targetDelayFrames);
+                _prevDelayFrames = _activeDelayFrames;
+                _delayFadePos = DelayFadeFrames;
             }
 
             bool muted = Volatile.Read(ref _branchMuted) != 0 || Volatile.Read(ref _masterMuted) != 0;
@@ -412,8 +472,10 @@ public sealed class OutputSplitterEngine : IDisposable
             float gain = _currentGain;
 
             float balance = Volatile.Read(ref _balance);
-            float leftScale = balance > 0f ? 1f - balance : 1f;
-            float rightScale = balance < 0f ? 1f + balance : 1f;
+            float goalLeftScale = balance > 0f ? 1f - balance : 1f;
+            float goalRightScale = balance < 0f ? 1f + balance : 1f;
+            float curLeftScale = _currentLeftScale;
+            float curRightScale = _currentRightScale;
 
             EqBundle eq = Volatile.Read(ref _eq);
             bool applyEq = eq.Enabled;
@@ -421,31 +483,72 @@ public sealed class OutputSplitterEngine : IDisposable
             int totalFrames = samplesRead / _channels;
             int rampSteps = Math.Min(totalFrames, 64);
             float gainStep = rampSteps > 0 ? (goalGain - gain) / rampSteps : 0f;
+            float leftStep = rampSteps > 0 ? (goalLeftScale - curLeftScale) / rampSteps : 0f;
+            float rightStep = rampSteps > 0 ? (goalRightScale - curRightScale) / rampSteps : 0f;
 
-            int delayFrames = Volatile.Read(ref _targetDelayFrames);
+            // Smooth crossfade whenever delay changes (Auto-align or manual slider drag).
+            int requestedDelayFrames = Volatile.Read(ref _targetDelayFrames);
+            if (requestedDelayFrames != _activeDelayFrames && _delayFadePos >= DelayFadeFrames)
+            {
+                _prevDelayFrames = _activeDelayFrames;
+                _activeDelayFrames = requestedDelayFrames;
+                _delayFadePos = 0;
+            }
+
             int writeFrame = _delayWriteFrame;
-            int readFrame = writeFrame - delayFrames;
-            if (readFrame < 0)
-                readFrame += _delayCapacityFrames;
-            bool applyDelay = delayFrames > 0;
+            int readFrameNew = writeFrame - _activeDelayFrames;
+            if (readFrameNew < 0) readFrameNew += _delayCapacityFrames;
+            int readFrameOld = writeFrame - _prevDelayFrames;
+            if (readFrameOld < 0) readFrameOld += _delayCapacityFrames;
 
+            bool applyDelay = _activeDelayFrames > 0 || _delayFadePos < DelayFadeFrames;
             float blockPeakL = 0f;
             float blockPeakR = 0f;
             int sampleIdx = offset;
 
             for (int f = 0; f < totalFrames; f++)
             {
-                gain = f < rampSteps ? gain + gainStep : goalGain;
+                if (f < rampSteps)
+                {
+                    gain += gainStep;
+                    curLeftScale += leftStep;
+                    curRightScale += rightStep;
+                }
+                else
+                {
+                    gain = goalGain;
+                    curLeftScale = goalLeftScale;
+                    curRightScale = goalRightScale;
+                }
+
+                bool crossfading = _delayFadePos < DelayFadeFrames;
+                float xf = crossfading ? (float)_delayFadePos / DelayFadeFrames : 1f;
+                if (crossfading) _delayFadePos++;
 
                 int writeBase = writeFrame * _channels;
-                int readBase = readFrame * _channels;
+                int readBaseNew = readFrameNew * _channels;
+                int readBaseOld = readFrameOld * _channels;
 
                 for (int ch = 0; ch < _channels; ch++)
                 {
                     float raw = buffer[sampleIdx];
                     _delayBuffer[writeBase + ch] = raw;
 
-                    float sample = applyDelay ? _delayBuffer[readBase + ch] : raw;
+                    float sample;
+                    if (!applyDelay)
+                    {
+                        sample = raw;
+                    }
+                    else if (crossfading)
+                    {
+                        float oldS = _prevDelayFrames > 0 ? _delayBuffer[readBaseOld + ch] : raw;
+                        float newS = _activeDelayFrames > 0 ? _delayBuffer[readBaseNew + ch] : raw;
+                        sample = oldS + (newS - oldS) * xf;
+                    }
+                    else
+                    {
+                        sample = _activeDelayFrames > 0 ? _delayBuffer[readBaseNew + ch] : raw;
+                    }
 
                     if (applyEq)
                     {
@@ -455,7 +558,7 @@ public sealed class OutputSplitterEngine : IDisposable
                     }
 
                     float pan = _channels >= 2
-                        ? (ch == 0 ? leftScale : ch == 1 ? rightScale : 1f)
+                        ? (ch == 0 ? curLeftScale : ch == 1 ? curRightScale : 1f)
                         : 1f;
 
                     float processed = AudioMath.SoftLimit(sample * gain * pan);
@@ -483,12 +586,11 @@ public sealed class OutputSplitterEngine : IDisposable
                 }
 
                 writeFrame++;
-                if (writeFrame == _delayCapacityFrames)
-                    writeFrame = 0;
-
-                readFrame++;
-                if (readFrame == _delayCapacityFrames)
-                    readFrame = 0;
+                if (writeFrame == _delayCapacityFrames) writeFrame = 0;
+                readFrameNew++;
+                if (readFrameNew == _delayCapacityFrames) readFrameNew = 0;
+                readFrameOld++;
+                if (readFrameOld == _delayCapacityFrames) readFrameOld = 0;
             }
 
             _delayWriteFrame = writeFrame;
@@ -503,6 +605,8 @@ public sealed class OutputSplitterEngine : IDisposable
             }
 
             _currentGain = goalGain;
+            _currentLeftScale = goalLeftScale;
+            _currentRightScale = goalRightScale;
 
             if (blockPeakL > Volatile.Read(ref _peakLeft))
                 Volatile.Write(ref _peakLeft, Math.Min(1f, blockPeakL));
@@ -529,7 +633,8 @@ public sealed class OutputSplitterEngine : IDisposable
     private SplitOutputBranch[] _branchSnapshot = Array.Empty<SplitOutputBranch>();
     private readonly object _sync = new();
 
-    private int _targetLatencyMs = 20;
+    private int _targetLatencyMs = 30;
+    private int _targetBluetoothLatencyMs = 60;
     private int _autoAlignEnabled = 1;
     private float _masterVolume = 1.0f;
     private int _masterMuted;
@@ -543,7 +648,13 @@ public sealed class OutputSplitterEngine : IDisposable
     public int TargetLatencyMs
     {
         get => Volatile.Read(ref _targetLatencyMs);
-        set => Volatile.Write(ref _targetLatencyMs, Math.Clamp(value, 5, 200));
+        set => Volatile.Write(ref _targetLatencyMs, Math.Clamp(value, 10, 160));
+    }
+
+    public int TargetBluetoothLatencyMs
+    {
+        get => Volatile.Read(ref _targetBluetoothLatencyMs);
+        set => Volatile.Write(ref _targetBluetoothLatencyMs, Math.Clamp(value, 20, 200));
     }
 
     public bool AutoAlignEnabled
@@ -679,7 +790,8 @@ public sealed class OutputSplitterEngine : IDisposable
             try
             {
                 LoopbackCapturePipeline pipeline = GetOrCreatePipelineUnsafe(route, sourceKey);
-                int requestedLatency = TargetLatencyMs;
+                int requestedLatency = route.CustomBufferMs
+                    ?? (route.IsBluetooth ? TargetBluetoothLatencyMs : TargetLatencyMs);
 
                 WaveFormat targetMixFormat;
                 double minPeriodMs = 3.0;
@@ -698,15 +810,19 @@ public sealed class OutputSplitterEngine : IDisposable
                     }
                 }
 
-                int effectiveLatency = Math.Max(requestedLatency, (int)Math.Ceiling(minPeriodMs));
-                double targetFillMs = Math.Max(8.0, effectiveLatency * 1.15);
-                double maxTrimMs = Math.Max(targetFillMs * 3.5, 45.0);
+                double floorMs = route.IsBluetooth ? Math.Max(minPeriodMs, 20.0) : Math.Max(minPeriodMs, 10.0);
+                int effectiveLatency = Math.Max(requestedLatency, (int)Math.Ceiling(floorMs));
+                // Avoid double-padding Bluetooth buffers (keep tighter multiplier while preserving click-free headroom).
+                double targetFillMs = route.IsBluetooth
+                    ? Math.Max(28.0, effectiveLatency * 1.15)
+                    : Math.Max(22.0, effectiveLatency * 1.35);
+                double maxTrimMs = Math.Max(targetFillMs * 4.5, route.IsBluetooth ? 220.0 : 180.0);
 
                 var buffer = new BufferedWaveProvider(pipeline.CaptureFormat)
                 {
-                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(140, effectiveLatency * 5)),
+                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(450, effectiveLatency * 8)),
                     DiscardOnBufferOverflow = true,
-                    ReadFully = true
+                    ReadFully = false
                 };
 
                 ISampleProvider chain = buffer.ToSampleProvider();
@@ -718,7 +834,7 @@ public sealed class OutputSplitterEngine : IDisposable
                     targetMixFormat.SampleRate,
                     targetFillMs,
                     allowLoopbackSilence: true,
-                    deadbandMs: 0.5,
+                    deadbandMs: 1.2,
                     maxOverflowTrimMs: maxTrimMs);
 
                 var processor = new GainDelayMeterSampleProvider(resampler);
@@ -732,7 +848,6 @@ public sealed class OutputSplitterEngine : IDisposable
                     route.TrebleDb,
                     route.Balance);
 
-                wasapiOut = CreateWasapiOut(targetDevice, effectiveLatency);
                 EventHandler<StoppedEventArgs> stoppedHandler = (_, args) =>
                 {
                     if (args.Exception is not null)
@@ -741,9 +856,14 @@ public sealed class OutputSplitterEngine : IDisposable
                         Task.Run(() => HandleBranchStoppedWithError(route, ex));
                     }
                 };
-                wasapiOut.PlaybackStopped += stoppedHandler;
 
-                wasapiOut.Init(new SampleToWaveProvider(processor));
+                wasapiOut = CreateAndInitWasapiOut(
+                    targetDevice,
+                    route,
+                    effectiveLatency,
+                    processor,
+                    stoppedHandler,
+                    out string activeModeLabel);
 
                 var branch = new SplitOutputBranch
                 {
@@ -758,6 +878,7 @@ public sealed class OutputSplitterEngine : IDisposable
                     TargetSampleRate = targetMixFormat.SampleRate,
                     DevicePeriodMs = defaultPeriodMs,
                     EffectiveLatencyMs = effectiveLatency,
+                    ActiveModeLabel = activeModeLabel,
                     PlaybackStoppedHandler = stoppedHandler
                 };
 
@@ -775,6 +896,7 @@ public sealed class OutputSplitterEngine : IDisposable
                 wasapiOut.Play();
 
                 route.BufferLatencyMs = effectiveLatency;
+                route.ActiveModeLabel = activeModeLabel;
                 route.Status = RouteStatus.Active;
                 route.StatusMessage = FormatLiveStatus(branch);
                 return true;
@@ -846,6 +968,50 @@ public sealed class OutputSplitterEngine : IDisposable
         {
             route.Status = RouteStatus.Stopped;
             route.StatusMessage = "Stopped";
+        }
+    }
+
+    public void RecalculateAutoAlign()
+    {
+        lock (_sync)
+        {
+            RecalculateAutoAlignLocked();
+        }
+    }
+
+    public bool RestartRouteIfActive(OutputSplitRoute route, out string? error)
+    {
+        error = null;
+        bool isActive;
+        lock (_sync)
+        {
+            isActive = _branchesByRouteId.ContainsKey(route.RouteId);
+        }
+
+        if (!isActive)
+            return true;
+
+        StopRoute(route);
+        return StartRoute(route, out error);
+    }
+
+    public void RestartActiveRoutesForTransport(bool isBluetooth, out string? lastError)
+    {
+        lastError = null;
+        List<OutputSplitRoute> routesToRestart;
+        lock (_sync)
+        {
+            routesToRestart = _branchesByRouteId.Values
+                .Select(b => b.Route)
+                .Where(r => r.IsBluetooth == isBluetooth && !r.CustomBufferMs.HasValue)
+                .ToList();
+        }
+
+        foreach (OutputSplitRoute route in routesToRestart)
+        {
+            StopRoute(route);
+            if (!StartRoute(route, out string? err) && err is not null)
+                lastError = err;
         }
     }
 
@@ -972,11 +1138,13 @@ public sealed class OutputSplitterEngine : IDisposable
                 snapshot = new List<SplitOutputBranch>(pipeline.Branches);
             }
 
+            // Solo branch fast-path: NEVER add alignment padding to a lone output (especially Bluetooth).
             if (snapshot.Count <= 1 || !autoAlign)
             {
                 foreach (SplitOutputBranch b in snapshot)
                 {
                     b.AutoAlignDelayMs = 0;
+                    b.Route.AutoAlignDelayMs = 0;
                     b.Processor.SetSettings(
                         b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs,
                         b.Route.BassDb, b.Route.MidDb, b.Route.TrebleDb, b.Route.Balance);
@@ -984,12 +1152,14 @@ public sealed class OutputSplitterEngine : IDisposable
                 continue;
             }
 
-            double maxLatencyMs = snapshot.Max(b => Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs));
+            double maxTotalMs = snapshot.Max(b =>
+                Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs) + b.Route.CalibratedDelayMs);
             foreach (SplitOutputBranch b in snapshot)
             {
-                double selfLatencyMs = Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs);
-                int alignMs = (int)Math.Clamp(Math.Round(maxLatencyMs - selfLatencyMs), 0, 100);
+                double selfTotalMs = Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs) + b.Route.CalibratedDelayMs;
+                int alignMs = (int)Math.Clamp(Math.Round(maxTotalMs - selfTotalMs), 0, 400);
                 b.AutoAlignDelayMs = alignMs;
+                b.Route.AutoAlignDelayMs = alignMs;
                 b.Processor.SetSettings(
                     b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs + alignMs,
                     b.Route.BassDb, b.Route.MidDb, b.Route.TrebleDb, b.Route.Balance);
@@ -1007,10 +1177,11 @@ public sealed class OutputSplitterEngine : IDisposable
             : (branch.Route.IsVirtualHub ? "Hub split" : "Mirroring");
         string fillPart = fillMs > 0.1 ? $" · Fill {fillMs:0.#} ms" : string.Empty;
         string driftPart = Math.Abs(ppm) < 5 ? "0 ppm" : $"{ppm:+0;-0} ppm";
+        string calPart = branch.Route.CalibratedDelayMs > 0 ? $" · Lag {branch.Route.CalibratedDelayMs} ms" : string.Empty;
         string autoPart = branch.AutoAlignDelayMs > 0 ? $" · Auto +{branch.AutoAlignDelayMs} ms" : string.Empty;
         string delayPart = branch.Route.DelayMs > 0 ? $" · Delay +{branch.Route.DelayMs} ms" : string.Empty;
         string trimPart = trims > 0 ? $" · {trims} resync(s)" : string.Empty;
-        return $"{modeLabel} · {branch.SourceSampleRate / 1000.0:0.#}→{branch.TargetSampleRate / 1000.0:0.#} kHz{fillPart} · Drift {driftPart}{autoPart}{delayPart}{trimPart}";
+        return $"{modeLabel} · {branch.ActiveModeLabel} · {branch.SourceSampleRate / 1000.0:0.#}→{branch.TargetSampleRate / 1000.0:0.#} kHz{fillPart} · Drift {driftPart}{calPart}{autoPart}{delayPart}{trimPart}";
     }
 
     private LoopbackCapturePipeline GetOrCreatePipelineUnsafe(OutputSplitRoute route, string sourceKey)
@@ -1089,16 +1260,115 @@ public sealed class OutputSplitterEngine : IDisposable
         }
     }
 
-    private static WasapiOut CreateWasapiOut(MMDevice targetDevice, int latencyMs)
+    private static WasapiOut CreateAndInitWasapiOut(
+        MMDevice targetDevice,
+        OutputSplitRoute route,
+        int latencyMs,
+        ISampleProvider processor,
+        EventHandler<StoppedEventArgs> stoppedHandler,
+        out string activeModeLabel)
     {
+        // 1. Optional Exclusive Mode for compatible wired / USB DAC endpoints (never Bluetooth A2DP).
+        if (route.SupportsExclusiveMode && route.UseExclusiveMode)
+        {
+            if (TryCreateAndInit(targetDevice, AudioClientShareMode.Exclusive, useEventSync: true,
+                    Math.Max(10, latencyMs), processor, stoppedHandler, tryPcm16Fallback: true, out WasapiOut? exclEv))
+            {
+                activeModeLabel = "Excl";
+                return exclEv!;
+            }
+
+            if (TryCreateAndInit(targetDevice, AudioClientShareMode.Exclusive, useEventSync: false,
+                    Math.Max(15, latencyMs), processor, stoppedHandler, tryPcm16Fallback: true, out WasapiOut? exclPoll))
+            {
+                activeModeLabel = "Excl (Poll)";
+                return exclPoll!;
+            }
+
+            // Transparent safe fallback to Shared Mode if Exclusive is busy or unsupported.
+            int safeSharedLatency = Math.Max(30, latencyMs);
+            if (TryCreateAndInit(targetDevice, AudioClientShareMode.Shared, useEventSync: true,
+                    safeSharedLatency, processor, stoppedHandler, tryPcm16Fallback: false, out WasapiOut? fbShared))
+            {
+                activeModeLabel = "Shared (Excl busy)";
+                return fbShared!;
+            }
+
+            var fbPoll = new WasapiOut(targetDevice, AudioClientShareMode.Shared, useEventSync: false, latency: Math.Max(60, latencyMs));
+            fbPoll.PlaybackStopped += stoppedHandler;
+            fbPoll.Init(new SampleToWaveProvider(processor));
+            activeModeLabel = "Shared (Poll)";
+            return fbPoll;
+        }
+
+        // 2. Shared Mode for Bluetooth A2DP / HFP / Virtual Hub / standard wired devices.
+        int safeEventLatency = route.IsBluetooth ? Math.Max(40, latencyMs) : Math.Max(30, latencyMs);
+        if (TryCreateAndInit(targetDevice, AudioClientShareMode.Shared, useEventSync: true,
+                safeEventLatency, processor, stoppedHandler, tryPcm16Fallback: false, out WasapiOut? sharedEv))
+        {
+            activeModeLabel = "Shared";
+            return sharedEv!;
+        }
+
+        var sharedPoll = new WasapiOut(targetDevice, AudioClientShareMode.Shared, useEventSync: false,
+            latency: Math.Max(route.IsBluetooth ? 60 : 50, latencyMs));
+        sharedPoll.PlaybackStopped += stoppedHandler;
+        sharedPoll.Init(new SampleToWaveProvider(processor));
+        activeModeLabel = "Shared (Poll)";
+        return sharedPoll;
+    }
+
+    private static bool TryCreateAndInit(
+        MMDevice device,
+        AudioClientShareMode shareMode,
+        bool useEventSync,
+        int latencyMs,
+        ISampleProvider processor,
+        EventHandler<StoppedEventArgs> stoppedHandler,
+        bool tryPcm16Fallback,
+        out WasapiOut? output)
+    {
+        output = null;
+        WasapiOut? candidate = null;
         try
         {
-            return new WasapiOut(targetDevice, AudioClientShareMode.Shared, useEventSync: true, latency: latencyMs);
+            candidate = new WasapiOut(device, shareMode, useEventSync, latencyMs);
+            candidate.PlaybackStopped += stoppedHandler;
+            candidate.Init(new SampleToWaveProvider(processor));
+            output = candidate;
+            return true;
         }
         catch
         {
-            return new WasapiOut(targetDevice, AudioClientShareMode.Shared, useEventSync: false, latency: Math.Max(60, latencyMs));
+            if (candidate is not null)
+            {
+                try { candidate.PlaybackStopped -= stoppedHandler; } catch { }
+                try { candidate.Dispose(); } catch { }
+            }
+            candidate = null;
         }
+
+        if (tryPcm16Fallback)
+        {
+            try
+            {
+                candidate = new WasapiOut(device, shareMode, useEventSync, latencyMs);
+                candidate.PlaybackStopped += stoppedHandler;
+                candidate.Init(processor.ToWaveProvider16());
+                output = candidate;
+                return true;
+            }
+            catch
+            {
+                if (candidate is not null)
+                {
+                    try { candidate.PlaybackStopped -= stoppedHandler; } catch { }
+                    try { candidate.Dispose(); } catch { }
+                }
+            }
+        }
+
+        return false;
     }
 
     private static ISampleProvider AdaptChannels(ISampleProvider source, int targetChannels)

@@ -172,8 +172,8 @@ internal sealed class ProcessLoopbackCapture : IDisposable
         {
             Marshal.StructureToPtr(wfx, pWfx, false);
             uint flags = AudioClientStreamFlagsLoopback | (useEventSync ? AudioClientStreamFlagsEventCallback : 0u);
-            // 20 ms buffer in 100-ns reference time units for polling mode; 0 lets Windows choose minimum for event sync.
-            long bufferDuration = useEventSync ? 0 : 200_000;
+            // 40 ms buffer in 100-ns reference time units for polling mode; 0 lets Windows choose minimum for event sync.
+            long bufferDuration = useEventSync ? 0 : 400_000;
             return client.Initialize(
                 AudioClientShareModeShared,
                 flags,

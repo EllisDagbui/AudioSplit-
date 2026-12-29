@@ -77,8 +77,46 @@
                                                             CommandParameter="{Binding}" />
                                                 </StackPanel>
                                                 <StackPanel>
-                                                    <TextBlock Text="{Binding FriendlyName}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding FormatSummary}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,1,0,0" />
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding FriendlyName}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" MaxWidth="260" />
+                                                        <Border Background="#1B1618"
+                                                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                                                BorderThickness="1"
+                                                                CornerRadius="4"
+                                                                Padding="5,1"
+                                                                Margin="6,0,0,0">
+                                                            <TextBlock Text="{Binding TransportBadge}" FontSize="9" FontWeight="Bold">
+                                                                <TextBlock.Style>
+                                                                    <Style TargetType="TextBlock">
+                                                                        <Setter Property="Foreground" Value="{StaticResource TextMutedBrush}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsBluetooth}" Value="True">
+                                                                                <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding IsBluetoothHandsFree}" Value="True">
+                                                                                <Setter Property="Foreground" Value="#F59E0B" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBlock.Style>
+                                                            </TextBlock>
+                                                        </Border>
+                                                    </StackPanel>
+                                                    <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                                        <TextBlock Text="{Binding FormatSummary}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                                        <TextBlock Text="{Binding CalibratedDelayLabel, StringFormat=' · {0}'}"
+                                                                   FontSize="11"
+                                                                   Foreground="#FCA5A5"
+                                                                   Visibility="{Binding IsBluetooth, Converter={StaticResource BoolToVis}}" />
+                                                        <Button Style="{StaticResource SecondaryButton}"
+                                                                Content="Test Lag"
+                                                                Padding="7,1"
+                                                                FontSize="10"
+                                                                Margin="8,0,0,0"
+                                                                Visibility="{Binding IsBluetooth, Converter={StaticResource BoolToVis}}"
+                                                                Command="{Binding DataContext.OpenLagCalibratorCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                                CommandParameter="{Binding}" />
+                                                    </StackPanel>
                                                 </StackPanel>
                                             </DockPanel>
 

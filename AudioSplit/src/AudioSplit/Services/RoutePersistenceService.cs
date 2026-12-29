@@ -7,7 +7,11 @@ namespace AudioSplit.Services;
 
 public sealed class AppSettingsConfig
 {
-    public int LatencyMs { get; set; } = 20;
+    public int? LatencyMs { get; set; }
+    public int WiredLatencyMs { get; set; } = 30;
+    public int BluetoothLatencyMs { get; set; } = 60;
+    public Dictionary<string, DeviceLatencyProfile> DeviceLatencyProfiles { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
     public bool FeedbackGuardEnabled { get; set; } = true;
     public bool AutoAlignOutputs { get; set; } = true;
     public float MasterVolume { get; set; } = 1.0f;

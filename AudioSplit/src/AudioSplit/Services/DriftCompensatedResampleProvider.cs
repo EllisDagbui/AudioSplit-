@@ -5,18 +5,25 @@ namespace AudioSplit.Services;
 
 /// <summary>
 /// Adaptive Asynchronous Sample Rate Converter (ASRC) that simultaneously:
-/// 1. Converts between differing endpoint sample rates (e.g. 44.1 kHz mic -> 48 kHz output).
+/// 1. Converts between differing endpoint sample rates (e.g. 44.1 kHz -> 48 kHz).
 /// 2. Continuously compensates for hardware crystal clock drift between independent input
-///    and output audio devices using a PI feedback loop on the branch buffer fill level.
+///    and output audio devices using a smooth PI feedback loop on total buffered audio.
 ///
-/// Uses 4-point Hermite cubic interpolation over a small interleaved float ring buffer with
-/// zero heap allocations inside Read().
+/// Designed for click-free, crack-free real-time playback:
+/// - Tracks BOTH queue duration and internal history frames so brief delivery gaps never
+///   trigger false silence cuts.
+/// - Pairs with BufferedWaveProvider (ReadFully = false) so empty reads never splice raw
+///   zeros into the middle of waveforms.
+/// - Applies smooth micro-fades (1.5–2 ms) on underrun, silence, resync, and recovery.
+/// - Holds _readPhase safely during starvation so resuming packets are never dropped.
 /// </summary>
 public sealed class DriftCompensatedResampleProvider : ISampleProvider
 {
-    // Max correction ±0.5% (±5000 ppm ≈ ±8.6 cents max — typical hardware drift is ±20–100 ppm).
-    private const double MaxCorrectionRatio = 0.005;
-    private const int HistoryCapacityFrames = 4096;
+    // Max correction ±0.4% (±4000 ppm ≈ ±6.9 cents max — typical hardware drift is ±20–100 ppm).
+    private const double MaxCorrectionRatio = 0.004;
+    private const int HistoryCapacityFrames = 8192;
+    private const int FadeOutFrames = 64;  // ~1.3 ms at 48 kHz
+    private const int FadeInFrames = 96;   // ~2.0 ms at 48 kHz
 
     private readonly ISampleProvider _source;
     private readonly BufferedWaveProvider _queue;
@@ -32,12 +39,17 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
 
     // Interleaved float ring of recently pulled input frames for 4-point Hermite interpolation.
     private readonly float[] _history;
+    private readonly float[] _lastOutputSample;
     private int _histStartFrame;
     private int _histFrameCount;
     private double _readPhase; // Fractional frame index relative to _histStartFrame
 
     // Reusable scratch array for pulling source frames without GC allocations on the audio thread.
-    private float[] _pullScratch = new float[2048];
+    private float[] _pullScratch = new float[4096];
+
+    // Smooth fade-envelope state to eliminate pops/cracks on underrun, silence, or resync.
+    private float _envelope = 0f;
+    private bool _needsFadeIn = true;
 
     // PI controller state for smooth drift tracking.
     private double _smoothedFillMs;
@@ -63,7 +75,7 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         int outputSampleRate,
         double targetFillMs,
         bool allowLoopbackSilence = false,
-        double deadbandMs = 0.6,
+        double deadbandMs = 1.2,
         double maxOverflowTrimMs = 0.0)
     {
         if (source.WaveFormat.Encoding != WaveFormatEncoding.IeeeFloat)
@@ -75,14 +87,15 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         _inputSampleRate = source.WaveFormat.SampleRate;
         _outputSampleRate = outputSampleRate;
         _nominalRatio = (double)_inputSampleRate / _outputSampleRate;
-        _targetFillMs = Math.Max(8.0, targetFillMs);
-        _deadbandMs = Math.Clamp(deadbandMs, 0.25, 3.0);
+        _targetFillMs = Math.Max(20.0, targetFillMs);
+        _deadbandMs = Math.Clamp(deadbandMs, 0.5, 4.0);
         _overflowTrimMs = maxOverflowTrimMs > 0.0
-            ? Math.Max(_targetFillMs * 2.5, maxOverflowTrimMs)
-            : Math.Max(_targetFillMs * 3.5, 45.0);
+            ? Math.Max(_targetFillMs * 3.5, maxOverflowTrimMs)
+            : Math.Max(_targetFillMs * 4.5, 180.0);
         _allowLoopbackSilence = allowLoopbackSilence;
         _outputFormat = WaveFormat.CreateIeeeFloatWaveFormat(outputSampleRate, _channels);
         _history = new float[HistoryCapacityFrames * _channels];
+        _lastOutputSample = new float[_channels];
         _smoothedFillMs = _targetFillMs;
     }
 
@@ -98,64 +111,71 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
             ResetHistory();
             _silenceMs = 0.0;
             _prerollActive = true;
+            _needsFadeIn = true;
             Volatile.Write(ref _fillTenthsMs, 0);
-            Array.Clear(buffer, offset, outFrames * _channels);
+            FillFadeOutToSilence(buffer, offset, outFrames);
             return outFrames * _channels;
         }
 
-        double bufferedMs = _queue.BufferedDuration.TotalMilliseconds;
+        double queueMs = _queue.BufferedDuration.TotalMilliseconds;
+        double unreadHistFrames = Math.Max(0.0, _histFrameCount - _readPhase);
+        double histMs = (unreadHistFrames * 1000.0) / _inputSampleRate;
+        double totalBufferedMs = queueMs + histMs;
         double blockMs = (outFrames * 1000.0) / _outputSampleRate;
 
-        // Wait until the queue reaches ~80% of target fill on startup (or after resync/silence)
-        // so the branch starts aligned right at the target fill without aggressive drift spikes.
+        // Wait until buffer reaches target fill on startup (or after resync/silence)
+        // so playback starts cushioned and rock-solid without instant underruns.
         if (_prerollActive)
         {
-            Volatile.Write(ref _fillTenthsMs, (int)Math.Round(bufferedMs * 10.0));
-            if (bufferedMs < _targetFillMs * 0.8)
+            Volatile.Write(ref _fillTenthsMs, (int)Math.Round(totalBufferedMs * 10.0));
+            if (totalBufferedMs < _targetFillMs * 0.90)
             {
-                Array.Clear(buffer, offset, outFrames * _channels);
+                FillFadeOutToSilence(buffer, offset, outFrames);
                 return outFrames * _channels;
             }
             _prerollActive = false;
             _silenceMs = 0.0;
-            _smoothedFillMs = bufferedMs;
+            _smoothedFillMs = totalBufferedMs;
             _integralErrorMs = 0.0;
+            _needsFadeIn = true;
         }
 
-        // Windows WASAPI loopback stops delivering packets when the source endpoint is silent.
-        // Freeze the PI drift loop during silence and re-preroll cleanly when playback resumes.
-        if (_allowLoopbackSilence && bufferedMs < 0.75)
+        // Freeze PI drift loop during extended loopback silence; only enter silence mode
+        // when BOTH queue AND internal history are genuinely empty.
+        if (_allowLoopbackSilence && totalBufferedMs < 1.0)
         {
             _silenceMs += blockMs;
             _integralErrorMs *= 0.98;
             Volatile.Write(ref _driftPpm, 0);
             Volatile.Write(ref _fillTenthsMs, 0);
-            if (_silenceMs > 100.0)
+            if (_silenceMs > 120.0)
             {
                 ResetHistory();
                 _prerollActive = true;
             }
-            Array.Clear(buffer, offset, outFrames * _channels);
+            _needsFadeIn = true;
+            FillFadeOutToSilence(buffer, offset, outFrames);
             return outFrames * _channels;
         }
         _silenceMs = 0.0;
 
-        // Tight drift safety valve: if a Windows stall or wake pushes one branch far behind
-        // its sibling outputs, snap it right back into alignment instead of echoing.
-        if (bufferedMs > _overflowTrimMs)
+        // Overflow safety valve: only snap back if a major OS wake/stall pushes one branch
+        // far behind its siblings. Fade out smoothly instead of hard-chopping.
+        if (queueMs > _overflowTrimMs)
         {
             _queue.ClearBuffer();
             ResetHistory();
             _prerollActive = true;
+            _needsFadeIn = true;
             Interlocked.Increment(ref _trimCount);
             Volatile.Write(ref _fillTenthsMs, 0);
-            Array.Clear(buffer, offset, outFrames * _channels);
+            FillFadeOutToSilence(buffer, offset, outFrames);
             return outFrames * _channels;
         }
 
-        // Smooth instantaneous fill level to reject normal OS timer/callback jitter while staying responsive.
-        double alpha = Math.Clamp(blockMs / 95.0, 0.03, 0.22);
-        _smoothedFillMs += alpha * (bufferedMs - _smoothedFillMs);
+        // Smooth total fill level heavily so normal OS timer/packet jitter never causes pitch wobble.
+        double alpha = Math.Clamp(blockMs / 180.0, 0.02, 0.14);
+        _smoothedFillMs += alpha * (totalBufferedMs - _smoothedFillMs);
         Volatile.Write(ref _fillTenthsMs, (int)Math.Round(_smoothedFillMs * 10.0));
 
         double errorMs = _smoothedFillMs - _targetFillMs;
@@ -164,29 +184,30 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         double correction;
         if (absError <= _deadbandMs)
         {
-            // Inside tight deadband: hold steady crystal-matched ratio with gentle integral bleed.
             _integralErrorMs *= 0.996;
-            correction = _integralErrorMs * 0.000006;
+            correction = _integralErrorMs * 0.000005;
         }
         else
         {
             double signedError = errorMs > 0 ? errorMs - _deadbandMs : errorMs + _deadbandMs;
-            _integralErrorMs = Math.Clamp(_integralErrorMs + signedError * (blockMs / 1000.0), -180.0, 180.0);
-
-            // Responsive yet transparent phase-locking loop:
-            // +1 ms excess fill -> ~+75 ppm (~0.13 cents, inaudible) smoothly pulling siblings together.
-            correction = (signedError * 0.000075) + (_integralErrorMs * 0.000010);
+            _integralErrorMs = Math.Clamp(_integralErrorMs + signedError * (blockMs / 1000.0), -160.0, 160.0);
+            correction = (signedError * 0.000045) + (_integralErrorMs * 0.000008);
         }
 
         correction = Math.Clamp(correction, -MaxCorrectionRatio, MaxCorrectionRatio);
         double step = _nominalRatio * (1.0 + correction);
         Volatile.Write(ref _driftPpm, (int)Math.Round(correction * 1_000_000.0));
 
-        // Pull enough input frames into the history ring to satisfy all output frames + 4-pt tap headroom.
+        // Pull only real captured input frames (ReadFully = false) into history.
         int neededInputFrames = (int)Math.Ceiling(_readPhase + (outFrames * step)) + 4;
         EnsureFramesAvailable(neededInputFrames);
 
+        float env = _envelope;
+        float fadeInStep = 1.0f / FadeInFrames;
+        float fadeOutStep = 1.0f / FadeOutFrames;
         int outIdx = offset;
+        bool hitUnderrun = false;
+
         for (int f = 0; f < outFrames; f++)
         {
             int baseFrame = (int)Math.Floor(_readPhase);
@@ -194,12 +215,28 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
 
             if (baseFrame + 2 >= _histFrameCount)
             {
-                // Extreme underrun safety: output zeros without crashing, keep remaining intact.
+                // Momentary underrun: hold phase (do NOT skip upcoming frames!) and ramp smoothly to 0.
+                hitUnderrun = true;
+                env = Math.Max(0f, env - fadeOutStep);
                 for (int ch = 0; ch < _channels; ch++)
-                    buffer[outIdx++] = 0f;
+                {
+                    float s = _lastOutputSample[ch] * env;
+                    buffer[outIdx++] = s;
+                }
+                _needsFadeIn = true;
             }
             else
             {
+                if (_needsFadeIn)
+                {
+                    env = Math.Min(1f, env + fadeInStep);
+                    if (env >= 1f) _needsFadeIn = false;
+                }
+                else
+                {
+                    env = 1f;
+                }
+
                 int i0 = RingFrameIndex(Math.Max(0, baseFrame - 1));
                 int i1 = RingFrameIndex(Math.Max(0, baseFrame));
                 int i2 = RingFrameIndex(Math.Min(_histFrameCount - 1, baseFrame + 1));
@@ -211,24 +248,64 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
                     float y1 = _history[i1 + ch];
                     float y2 = _history[i2 + ch];
                     float y3 = _history[i3 + ch];
-                    buffer[outIdx++] = HermiteInterpolate(y0, y1, y2, y3, (float)frac);
+                    float s = HermiteInterpolate(y0, y1, y2, y3, (float)frac);
+                    _lastOutputSample[ch] = s;
+                    buffer[outIdx++] = s * env;
                 }
-            }
 
-            _readPhase += step;
+                _readPhase += step;
+            }
+        }
+
+        _envelope = env;
+
+        // If we hit a brief underrun, re-enable a short preroll so the next block doesn't immediately stutter.
+        if (hitUnderrun && _queue.BufferedDuration.TotalMilliseconds < 2.0)
+        {
+            _prerollActive = true;
         }
 
         // Discard fully consumed frames while retaining 2 previous frames for continuous cubic taps.
-        int discard = Math.Max(0, (int)Math.Floor(_readPhase) - 2);
+        int maxDiscard = Math.Max(0, _histFrameCount - 2);
+        int discard = Math.Clamp((int)Math.Floor(_readPhase) - 2, 0, maxDiscard);
         if (discard > 0)
         {
-            discard = Math.Min(discard, _histFrameCount);
             _histStartFrame = (_histStartFrame + discard) % HistoryCapacityFrames;
             _histFrameCount -= discard;
             _readPhase -= discard;
+            if (_readPhase < 0.0) _readPhase = 0.0;
         }
 
         return outFrames * _channels;
+    }
+
+    private void FillFadeOutToSilence(float[] buffer, int offset, int outFrames)
+    {
+        float env = _envelope;
+        float fadeOutStep = 1.0f / FadeOutFrames;
+        int outIdx = offset;
+
+        if (env <= 0.0001f)
+        {
+            _envelope = 0f;
+            Array.Clear(_lastOutputSample);
+            Array.Clear(buffer, offset, outFrames * _channels);
+            return;
+        }
+
+        for (int f = 0; f < outFrames; f++)
+        {
+            env = Math.Max(0f, env - fadeOutStep);
+            for (int ch = 0; ch < _channels; ch++)
+                buffer[outIdx++] = _lastOutputSample[ch] * env;
+        }
+
+        _envelope = env;
+        if (env <= 0.0001f)
+        {
+            _envelope = 0f;
+            Array.Clear(_lastOutputSample);
+        }
     }
 
     private void EnsureFramesAvailable(int neededFrames)
