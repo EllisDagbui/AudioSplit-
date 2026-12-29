@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Threading;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 using AudioSplit.Models;
 
 namespace AudioSplit.Services;
