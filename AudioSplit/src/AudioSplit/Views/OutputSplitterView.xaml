@@ -12,6 +12,18 @@
         <!-- Section Header -->
         <DockPanel Grid.Row="0" Margin="0,0,0,16">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <CheckBox IsChecked="{Binding AutoAlignOutputs, Mode=TwoWay}"
+                          Content="Auto-align"
+                          FontSize="12"
+                          Foreground="{StaticResource TextSecondaryBrush}"
+                          Margin="0,0,12,0"
+                          VerticalAlignment="Center"
+                          ToolTip="Automatically aligns faster wired outputs to match the slowest reported output device period. Use the Delay slider below for Bluetooth wireless offset." />
+                <Button Style="{StaticResource SecondaryButton}"
+                        Command="{Binding ResyncSplitRoutesCommand}"
+                        Content="Re-sync"
+                        Margin="0,0,8,0"
+                        ToolTip="Snap all active outputs back onto the exact same live frame edge." />
                 <Button Style="{StaticResource DangerButton}"
                         Command="{Binding StopAllSplitRoutesCommand}"
                         Content="Stop All"

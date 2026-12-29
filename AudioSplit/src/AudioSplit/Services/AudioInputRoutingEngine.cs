@@ -197,7 +197,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
     public int TargetLatencyMs
     {
         get => Volatile.Read(ref _targetLatencyMs);
-        set => Volatile.Write(ref _targetLatencyMs, Math.Clamp(value, 20, 200));
+        set => Volatile.Write(ref _targetLatencyMs, Math.Clamp(value, 5, 200));
     }
 
     public bool FeedbackGuardEnabled
@@ -261,23 +261,33 @@ public sealed class AudioInputRoutingEngine : IDisposable
             try
             {
                 InputCapturePipeline pipeline = GetOrCreatePipelineUnsafe(route.InputDeviceId, route.InputDeviceName);
-                int latency = TargetLatencyMs;
+                int requestedLatency = TargetLatencyMs;
 
-                // Generous ring headroom (~6x latency, min 240 ms) centered on target fill (~1.25x latency, min 45 ms)
-                // so the PI drift-compensating resampler absorbs jitter and clock skew without packet drops or pops.
-                double targetFillMs = Math.Max(45.0, latency * 1.25);
+                WaveFormat outputMixFormat;
+                double minPeriodMs = 3.0;
+                using (AudioClient tempClient = outputDevice.AudioClient)
+                {
+                    outputMixFormat = tempClient.MixFormat;
+                    try
+                    {
+                        minPeriodMs = Math.Max(1.0, tempClient.MinimumDevicePeriod / 10_000.0);
+                    }
+                    catch
+                    {
+                        // Keep safe default if driver does not report MinimumDevicePeriod.
+                    }
+                }
+
+                int latency = Math.Max(requestedLatency, (int)Math.Ceiling(minPeriodMs));
+                double targetFillMs = Math.Max(8.0, latency * 1.15);
+                double maxTrimMs = Math.Max(targetFillMs * 3.5, 45.0);
                 var buffer = new BufferedWaveProvider(pipeline.CaptureFormat)
                 {
-                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(240, latency * 6)),
+                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(140, latency * 5)),
                     DiscardOnBufferOverflow = true,
                     ReadFully = true
                 };
 
-                WaveFormat outputMixFormat;
-                using (AudioClient tempClient = outputDevice.AudioClient)
-                {
-                    outputMixFormat = tempClient.MixFormat;
-                }
                 ISampleProvider chain = buffer.ToSampleProvider();
 
                 // Match channel count (mono mic -> stereo speakers, or vice versa).
@@ -288,7 +298,10 @@ public sealed class AudioInputRoutingEngine : IDisposable
                     chain,
                     buffer,
                     outputMixFormat.SampleRate,
-                    targetFillMs);
+                    targetFillMs,
+                    allowLoopbackSilence: false,
+                    deadbandMs: 0.5,
+                    maxOverflowTrimMs: maxTrimMs);
 
                 var processor = new GainLimiterMeterSampleProvider(resampler, route.IsFeedbackWarning);
                 processor.SetVolumeAndMute(route.Volume, route.IsMuted);
@@ -459,9 +472,11 @@ public sealed class AudioInputRoutingEngine : IDisposable
     {
         int ppm = branch.Resampler.CurrentDriftPpm;
         int trims = branch.Resampler.OverflowTrimCount;
+        double fillMs = branch.Resampler.CurrentBufferFillMs;
+        string fillPart = fillMs > 0.1 ? $" · Fill {fillMs:0.#} ms" : string.Empty;
         string driftPart = Math.Abs(ppm) < 5 ? "0 ppm" : $"{ppm:+0;-0} ppm";
-        string trimPart = trims > 0 ? $" · {trims} reset(s)" : string.Empty;
-        return $"Live · {branch.InputSampleRate / 1000.0:0.#}→{branch.OutputSampleRate / 1000.0:0.#} kHz · Drift {driftPart}{trimPart}";
+        string trimPart = trims > 0 ? $" · {trims} resync(s)" : string.Empty;
+        return $"Live · {branch.InputSampleRate / 1000.0:0.#}→{branch.OutputSampleRate / 1000.0:0.#} kHz{fillPart} · Drift {driftPart}{trimPart}";
     }
 
     private InputCapturePipeline GetOrCreatePipelineUnsafe(string inputDeviceId, string inputDeviceName)
@@ -473,7 +488,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
         if (captureDevice is null)
             throw new InvalidOperationException($"Input device '{inputDeviceName}' is unavailable.");
 
-        int latency = Math.Clamp(TargetLatencyMs, 20, 120);
+        int latency = Math.Clamp(TargetLatencyMs, 5, 120);
         WasapiCapture? capture = null;
 
         try

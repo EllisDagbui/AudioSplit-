@@ -6,8 +6,9 @@ namespace AudioSplit.Services;
 
 public sealed class AppSettingsConfig
 {
-    public int LatencyMs { get; set; } = 40;
+    public int LatencyMs { get; set; } = 20;
     public bool FeedbackGuardEnabled { get; set; } = true;
+    public bool AutoAlignOutputs { get; set; } = true;
     public string? LastSelectedInputDeviceId { get; set; }
     public List<SavedInputRoute> SavedInputRoutes { get; set; } = new();
     public string? LastSelectedSplitSourceDeviceId { get; set; }

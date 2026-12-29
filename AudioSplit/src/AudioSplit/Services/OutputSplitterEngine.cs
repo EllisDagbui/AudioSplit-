@@ -162,6 +162,9 @@ public sealed class OutputSplitterEngine : IDisposable
         public required WasapiOut Output { get; init; }
         public required int SourceSampleRate { get; init; }
         public required int TargetSampleRate { get; init; }
+        public required double DevicePeriodMs { get; init; }
+        public required int EffectiveLatencyMs { get; init; }
+        public int AutoAlignDelayMs { get; set; }
         public EventHandler<StoppedEventArgs>? PlaybackStoppedHandler { get; set; }
         public int DisposedFlag;
 
@@ -181,7 +184,8 @@ public sealed class OutputSplitterEngine : IDisposable
 
     /// <summary>
     /// Zero-allocation ISampleProvider stage performing optional circular lip-sync delay
-    /// (0-300 ms), smooth gain ramping, mute gating, soft limiting, and peak metering.
+    /// (manual 0-300 ms + hardware auto-alignment), smooth gain ramping, mute gating,
+    /// soft limiting, and peak metering.
     /// </summary>
     private sealed class GainDelayMeterSampleProvider : ISampleProvider
     {
@@ -192,6 +196,7 @@ public sealed class OutputSplitterEngine : IDisposable
         private readonly int _delayCapacityFrames;
         private int _delayWriteFrame;
         private int _targetDelayFrames;
+        private int _clearDelayFlag;
         private float _targetGain = 1.0f;
         private float _currentGain = 1.0f;
         private int _isMuted;
@@ -204,19 +209,21 @@ public sealed class OutputSplitterEngine : IDisposable
             _source = source;
             _channels = Math.Max(1, source.WaveFormat.Channels);
             _sampleRate = Math.Max(8000, source.WaveFormat.SampleRate);
-            _delayCapacityFrames = (int)Math.Ceiling(_sampleRate * 0.35) + 1;
+            _delayCapacityFrames = (int)Math.Ceiling(_sampleRate * 0.45) + 1;
             _delayBuffer = new float[_delayCapacityFrames * _channels];
         }
 
-        public void SetSettings(float volume, bool muted, int delayMs)
+        public void SetSettings(float volume, bool muted, int totalDelayMs)
         {
             Volatile.Write(ref _targetGain, Math.Clamp(volume, 0f, 1.5f));
             Volatile.Write(ref _isMuted, muted ? 1 : 0);
 
-            int clampedMs = Math.Clamp(delayMs, 0, 300);
+            int clampedMs = Math.Clamp(totalDelayMs, 0, 400);
             int frames = (int)Math.Round(clampedMs * _sampleRate / 1000.0);
             Volatile.Write(ref _targetDelayFrames, Math.Clamp(frames, 0, _delayCapacityFrames - 1));
         }
+
+        public void RequestClearDelay() => Volatile.Write(ref _clearDelayFlag, 1);
 
         public float ConsumePeakLevel() => Interlocked.Exchange(ref _peakLevel, 0f);
 
@@ -227,6 +234,12 @@ public sealed class OutputSplitterEngine : IDisposable
             {
                 Volatile.Write(ref _peakLevel, 0f);
                 return samplesRead;
+            }
+
+            if (Interlocked.Exchange(ref _clearDelayFlag, 0) != 0)
+            {
+                Array.Clear(_delayBuffer);
+                _delayWriteFrame = 0;
             }
 
             bool muted = Volatile.Read(ref _isMuted) != 0;
@@ -302,7 +315,8 @@ public sealed class OutputSplitterEngine : IDisposable
     private readonly Dictionary<string, LoopbackCapturePipeline> _pipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SplitOutputBranch> _branchesByRouteId = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _sync = new();
-    private int _targetLatencyMs = 40;
+    private int _targetLatencyMs = 20;
+    private int _autoAlignEnabled = 1;
     private int _statusPollCounter;
     private bool _disposed;
 
@@ -313,7 +327,20 @@ public sealed class OutputSplitterEngine : IDisposable
     public int TargetLatencyMs
     {
         get => Volatile.Read(ref _targetLatencyMs);
-        set => Volatile.Write(ref _targetLatencyMs, Math.Clamp(value, 20, 200));
+        set => Volatile.Write(ref _targetLatencyMs, Math.Clamp(value, 5, 200));
+    }
+
+    public bool AutoAlignEnabled
+    {
+        get => Volatile.Read(ref _autoAlignEnabled) != 0;
+        set
+        {
+            Volatile.Write(ref _autoAlignEnabled, value ? 1 : 0);
+            lock (_sync)
+            {
+                RecalculateAutoAlignLocked();
+            }
+        }
     }
 
     public OutputSplitterEngine(AudioDeviceService deviceService)
@@ -404,21 +431,36 @@ public sealed class OutputSplitterEngine : IDisposable
             try
             {
                 LoopbackCapturePipeline pipeline = GetOrCreatePipelineUnsafe(route, sourceKey);
-                int latency = TargetLatencyMs;
-
-                double targetFillMs = Math.Max(50.0, latency * 1.4);
-                var buffer = new BufferedWaveProvider(pipeline.CaptureFormat)
-                {
-                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(300, latency * 8)),
-                    DiscardOnBufferOverflow = true,
-                    ReadFully = true
-                };
+                int requestedLatency = TargetLatencyMs;
 
                 WaveFormat targetMixFormat;
+                double minPeriodMs = 3.0;
+                double defaultPeriodMs = 10.0;
                 using (AudioClient tempClient = targetDevice.AudioClient)
                 {
                     targetMixFormat = tempClient.MixFormat;
+                    try
+                    {
+                        minPeriodMs = Math.Max(1.0, tempClient.MinimumDevicePeriod / 10_000.0);
+                        defaultPeriodMs = Math.Max(minPeriodMs, tempClient.DefaultDevicePeriod / 10_000.0);
+                    }
+                    catch
+                    {
+                        // Keep safe defaults if a virtual driver does not expose period hints.
+                    }
                 }
+
+                // Respect hardware minimum period while running as close to requested ultra-low latency as possible.
+                int effectiveLatency = Math.Max(requestedLatency, (int)Math.Ceiling(minPeriodMs));
+                double targetFillMs = Math.Max(8.0, effectiveLatency * 1.15);
+                double maxTrimMs = Math.Max(targetFillMs * 3.5, 45.0);
+
+                var buffer = new BufferedWaveProvider(pipeline.CaptureFormat)
+                {
+                    BufferDuration = TimeSpan.FromMilliseconds(Math.Max(140, effectiveLatency * 5)),
+                    DiscardOnBufferOverflow = true,
+                    ReadFully = true
+                };
 
                 ISampleProvider chain = buffer.ToSampleProvider();
                 chain = AdaptChannels(chain, targetMixFormat.Channels);
@@ -428,12 +470,14 @@ public sealed class OutputSplitterEngine : IDisposable
                     buffer,
                     targetMixFormat.SampleRate,
                     targetFillMs,
-                    allowLoopbackSilence: true);
+                    allowLoopbackSilence: true,
+                    deadbandMs: 0.5,
+                    maxOverflowTrimMs: maxTrimMs);
 
                 var processor = new GainDelayMeterSampleProvider(resampler);
                 processor.SetSettings(route.Volume, route.IsMuted, route.DelayMs);
 
-                wasapiOut = CreateWasapiOut(targetDevice, latency);
+                wasapiOut = CreateWasapiOut(targetDevice, effectiveLatency);
                 EventHandler<StoppedEventArgs> stoppedHandler = (_, args) =>
                 {
                     if (args.Exception is not null)
@@ -457,8 +501,13 @@ public sealed class OutputSplitterEngine : IDisposable
                     Output = wasapiOut,
                     SourceSampleRate = pipeline.CaptureFormat.SampleRate,
                     TargetSampleRate = targetMixFormat.SampleRate,
+                    DevicePeriodMs = defaultPeriodMs,
+                    EffectiveLatencyMs = effectiveLatency,
                     PlaybackStoppedHandler = stoppedHandler
                 };
+
+                // Clear startup buffer right before joining so the new branch locks immediately to the live edge.
+                buffer.ClearBuffer();
 
                 lock (pipeline.BranchLock)
                 {
@@ -467,9 +516,10 @@ public sealed class OutputSplitterEngine : IDisposable
                 _branchesByRouteId[route.RouteId] = branch;
                 branchRegistered = true;
 
+                RecalculateAutoAlignLocked();
                 wasapiOut.Play();
 
-                route.BufferLatencyMs = latency;
+                route.BufferLatencyMs = effectiveLatency;
                 route.Status = RouteStatus.Active;
                 route.StatusMessage = FormatLiveStatus(branch);
                 return true;
@@ -524,6 +574,8 @@ public sealed class OutputSplitterEngine : IDisposable
                     emptyPipelineToDispose = pipeline;
                 }
             }
+
+            RecalculateAutoAlignLocked();
         }
 
         branchToDispose.Dispose();
@@ -534,6 +586,27 @@ public sealed class OutputSplitterEngine : IDisposable
         {
             route.Status = RouteStatus.Stopped;
             route.StatusMessage = "Stopped";
+        }
+    }
+
+    public void ResyncAll()
+    {
+        lock (_sync)
+        {
+            foreach (LoopbackCapturePipeline pipeline in _pipelines.Values)
+            {
+                lock (pipeline.BranchLock)
+                {
+                    for (int i = 0; i < pipeline.Branches.Count; i++)
+                    {
+                        SplitOutputBranch branch = pipeline.Branches[i];
+                        branch.Buffer.ClearBuffer();
+                        branch.Resampler.RequestResync();
+                        branch.Processor.RequestClearDelay();
+                    }
+                }
+            }
+            RecalculateAutoAlignLocked();
         }
     }
 
@@ -573,13 +646,13 @@ public sealed class OutputSplitterEngine : IDisposable
         lock (_sync)
         {
             if (_branchesByRouteId.TryGetValue(route.RouteId, out SplitOutputBranch? branch))
-                branch.Processor.SetSettings(route.Volume, route.IsMuted, route.DelayMs);
+                branch.Processor.SetSettings(route.Volume, route.IsMuted, route.DelayMs + branch.AutoAlignDelayMs);
         }
     }
 
     public void PollPeakMeters()
     {
-        bool updateStatusText = (++_statusPollCounter % 20) == 0;
+        bool updateStatusText = (++_statusPollCounter % 10) == 0; // ~2x/sec for live sync visibility
 
         lock (_sync)
         {
@@ -592,15 +665,50 @@ public sealed class OutputSplitterEngine : IDisposable
         }
     }
 
+    private void RecalculateAutoAlignLocked()
+    {
+        bool autoAlign = AutoAlignEnabled;
+        foreach (LoopbackCapturePipeline pipeline in _pipelines.Values)
+        {
+            List<SplitOutputBranch> snapshot;
+            lock (pipeline.BranchLock)
+            {
+                snapshot = new List<SplitOutputBranch>(pipeline.Branches);
+            }
+
+            if (snapshot.Count <= 1 || !autoAlign)
+            {
+                foreach (SplitOutputBranch b in snapshot)
+                {
+                    b.AutoAlignDelayMs = 0;
+                    b.Processor.SetSettings(b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs);
+                }
+                continue;
+            }
+
+            double maxLatencyMs = snapshot.Max(b => Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs));
+            foreach (SplitOutputBranch b in snapshot)
+            {
+                double selfLatencyMs = Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs);
+                int alignMs = (int)Math.Clamp(Math.Round(maxLatencyMs - selfLatencyMs), 0, 100);
+                b.AutoAlignDelayMs = alignMs;
+                b.Processor.SetSettings(b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs + alignMs);
+            }
+        }
+    }
+
     private static string FormatLiveStatus(SplitOutputBranch branch)
     {
         int ppm = branch.Resampler.CurrentDriftPpm;
         int trims = branch.Resampler.OverflowTrimCount;
+        double fillMs = branch.Resampler.CurrentBufferFillMs;
         string modeLabel = branch.Route.SourceKind == SplitSourceKind.App ? "App mirror" : "Mirroring";
+        string fillPart = fillMs > 0.1 ? $" · Fill {fillMs:0.#} ms" : string.Empty;
         string driftPart = Math.Abs(ppm) < 5 ? "0 ppm" : $"{ppm:+0;-0} ppm";
-        string delayPart = branch.Route.DelayMs > 0 ? $" · Delay {branch.Route.DelayMs} ms" : string.Empty;
-        string trimPart = trims > 0 ? $" · {trims} reset(s)" : string.Empty;
-        return $"{modeLabel} · {branch.SourceSampleRate / 1000.0:0.#}→{branch.TargetSampleRate / 1000.0:0.#} kHz · Drift {driftPart}{delayPart}{trimPart}";
+        string autoPart = branch.AutoAlignDelayMs > 0 ? $" · Auto +{branch.AutoAlignDelayMs} ms" : string.Empty;
+        string delayPart = branch.Route.DelayMs > 0 ? $" · Delay +{branch.Route.DelayMs} ms" : string.Empty;
+        string trimPart = trims > 0 ? $" · {trims} resync(s)" : string.Empty;
+        return $"{modeLabel} · {branch.SourceSampleRate / 1000.0:0.#}→{branch.TargetSampleRate / 1000.0:0.#} kHz{fillPart} · Drift {driftPart}{autoPart}{delayPart}{trimPart}";
     }
 
     private LoopbackCapturePipeline GetOrCreatePipelineUnsafe(OutputSplitRoute route, string sourceKey)

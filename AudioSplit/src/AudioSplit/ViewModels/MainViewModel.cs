@@ -35,8 +35,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _newSplitGroupName = string.Empty;
     private string? _errorBannerMessage;
     private string? _infoBannerMessage;
-    private int _selectedLatencyMs = 40;
+    private int _selectedLatencyMs = 20;
     private bool _feedbackGuardEnabled = true;
+    private bool _autoAlignOutputs = true;
     private bool _isDisposed;
 
     public ObservableCollection<AudioDeviceInfo> InputDevices { get; } = new();
@@ -51,7 +52,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<OutputChoiceOption> AppOutputOptions { get; } = new();
     public ObservableCollection<string> DeviceActivityLog { get; } = new();
 
-    public IReadOnlyList<int> LatencyOptions { get; } = new[] { 20, 30, 40, 60, 80, 120 };
+    public IReadOnlyList<int> LatencyOptions { get; } = new[] { 5, 10, 15, 20, 30, 40, 60, 80, 120 };
 
     public bool IsInputRoutingSelected
     {
@@ -201,6 +202,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool AutoAlignOutputs
+    {
+        get => _autoAlignOutputs;
+        set
+        {
+            if (SetProperty(ref _autoAlignOutputs, value))
+            {
+                _outputSplitterEngine.AutoAlignEnabled = value;
+                SaveConfig();
+            }
+        }
+    }
+
     public string? ErrorBannerMessage
     {
         get => _errorBannerMessage;
@@ -226,6 +240,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ICommand AddAndStartSplitRoutesCommand { get; }
     public ICommand ToggleSplitRouteCommand { get; }
     public ICommand RemoveSplitRouteCommand { get; }
+    public ICommand ResyncSplitRoutesCommand { get; }
     public ICommand StopAllSplitRoutesCommand { get; }
     public ICommand SaveSplitGroupCommand { get; }
     public ICommand LoadSplitGroupCommand { get; }
@@ -288,6 +303,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AddAndStartSplitRoutesCommand = new RelayCommand(AddAndStartSplitRoutes, CanStartSplitRoutes);
         ToggleSplitRouteCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) ToggleSplitRoute(s); });
         RemoveSplitRouteCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) RemoveSplitRoute(s); });
+        ResyncSplitRoutesCommand = new RelayCommand(ResyncSplitRoutes, () => OutputSplitRoutes.Any(s => s.IsActive));
         StopAllSplitRoutesCommand = new RelayCommand(StopAllSplitRoutes, () => OutputSplitRoutes.Any(s => s.IsActive));
         SaveSplitGroupCommand = new RelayCommand(SaveSplitGroup, CanSaveSplitGroup);
         LoadSplitGroupCommand = new RelayCommand(p => { if (p is OutputSplitGroup g) LoadSplitGroup(g, autoStart: false); });
@@ -312,13 +328,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void Initialize()
     {
         AppSettingsConfig config = _persistenceService.Load();
-        _selectedLatencyMs = LatencyOptions.Contains(config.LatencyMs) ? config.LatencyMs : 40;
+        _selectedLatencyMs = LatencyOptions.Contains(config.LatencyMs) ? config.LatencyMs : 20;
         _feedbackGuardEnabled = config.FeedbackGuardEnabled;
+        _autoAlignOutputs = config.AutoAlignOutputs;
         _routingEngine.TargetLatencyMs = _selectedLatencyMs;
         _outputSplitterEngine.TargetLatencyMs = _selectedLatencyMs;
+        _outputSplitterEngine.AutoAlignEnabled = _autoAlignOutputs;
         _routingEngine.FeedbackGuardEnabled = _feedbackGuardEnabled;
         OnPropertyChanged(nameof(SelectedLatencyMs));
         OnPropertyChanged(nameof(FeedbackGuardEnabled));
+        OnPropertyChanged(nameof(AutoAlignOutputs));
 
         RefreshDevices();
 
@@ -967,6 +986,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RelayCommand.RaiseCanExecuteChanged();
     }
 
+    private void ResyncSplitRoutes()
+    {
+        _outputSplitterEngine.ResyncAll();
+        InfoBannerMessage = "Re-synced all active outputs onto the live frame edge.";
+        AppendLog("Re-synced all active output split buffers.");
+    }
+
     private void StopAllSplitRoutes()
     {
         _outputSplitterEngine.StopAll();
@@ -1187,6 +1213,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             LatencyMs = _selectedLatencyMs,
             FeedbackGuardEnabled = _feedbackGuardEnabled,
+            AutoAlignOutputs = _autoAlignOutputs,
             LastSelectedInputDeviceId = _selectedInputDevice?.Id,
             SavedInputRoutes = ActiveRoutes.Select(r => new SavedInputRoute
             {

@@ -16,7 +16,6 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
 {
     // Max correction ±0.5% (±5000 ppm ≈ ±8.6 cents max — typical hardware drift is ±20–100 ppm).
     private const double MaxCorrectionRatio = 0.005;
-    private const double DeadbandMs = 2.0;
     private const int HistoryCapacityFrames = 4096;
 
     private readonly ISampleProvider _source;
@@ -26,6 +25,7 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
     private readonly int _outputSampleRate;
     private readonly double _nominalRatio;
     private readonly double _targetFillMs;
+    private readonly double _deadbandMs;
     private readonly double _overflowTrimMs;
     private readonly bool _allowLoopbackSilence;
     private readonly WaveFormat _outputFormat;
@@ -44,20 +44,27 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
     private double _integralErrorMs;
     private double _silenceMs;
     private bool _prerollActive = true;
+    private int _resyncRequested;
     private int _driftPpm;
     private int _trimCount;
+    private int _fillTenthsMs;
 
     public WaveFormat WaveFormat => _outputFormat;
     public int CurrentDriftPpm => Volatile.Read(ref _driftPpm);
     public int OverflowTrimCount => Volatile.Read(ref _trimCount);
+    public double CurrentBufferFillMs => Volatile.Read(ref _fillTenthsMs) / 10.0;
     public double TargetFillMs => _targetFillMs;
+
+    public void RequestResync() => Volatile.Write(ref _resyncRequested, 1);
 
     public DriftCompensatedResampleProvider(
         ISampleProvider source,
         BufferedWaveProvider queue,
         int outputSampleRate,
         double targetFillMs,
-        bool allowLoopbackSilence = false)
+        bool allowLoopbackSilence = false,
+        double deadbandMs = 0.6,
+        double maxOverflowTrimMs = 0.0)
     {
         if (source.WaveFormat.Encoding != WaveFormatEncoding.IeeeFloat)
             throw new ArgumentException("Source must provide 32-bit IEEE float samples.", nameof(source));
@@ -68,8 +75,11 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         _inputSampleRate = source.WaveFormat.SampleRate;
         _outputSampleRate = outputSampleRate;
         _nominalRatio = (double)_inputSampleRate / _outputSampleRate;
-        _targetFillMs = Math.Max(25.0, targetFillMs);
-        _overflowTrimMs = Math.Max(_targetFillMs * 3.0, queue.BufferDuration.TotalMilliseconds * 0.85);
+        _targetFillMs = Math.Max(8.0, targetFillMs);
+        _deadbandMs = Math.Clamp(deadbandMs, 0.25, 3.0);
+        _overflowTrimMs = maxOverflowTrimMs > 0.0
+            ? Math.Max(_targetFillMs * 2.5, maxOverflowTrimMs)
+            : Math.Max(_targetFillMs * 3.5, 45.0);
         _allowLoopbackSilence = allowLoopbackSilence;
         _outputFormat = WaveFormat.CreateIeeeFloatWaveFormat(outputSampleRate, _channels);
         _history = new float[HistoryCapacityFrames * _channels];
@@ -82,13 +92,25 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         if (outFrames <= 0)
             return 0;
 
+        if (Interlocked.Exchange(ref _resyncRequested, 0) != 0)
+        {
+            _queue.ClearBuffer();
+            ResetHistory();
+            _silenceMs = 0.0;
+            _prerollActive = true;
+            Volatile.Write(ref _fillTenthsMs, 0);
+            Array.Clear(buffer, offset, outFrames * _channels);
+            return outFrames * _channels;
+        }
+
         double bufferedMs = _queue.BufferedDuration.TotalMilliseconds;
         double blockMs = (outFrames * 1000.0) / _outputSampleRate;
 
-        // Wait until the queue reaches ~80% of target fill on startup (or after loopback silence)
-        // so the branch does not immediately underrun or trigger aggressive negative drift correction at 0 ms.
+        // Wait until the queue reaches ~80% of target fill on startup (or after resync/silence)
+        // so the branch starts aligned right at the target fill without aggressive drift spikes.
         if (_prerollActive)
         {
+            Volatile.Write(ref _fillTenthsMs, (int)Math.Round(bufferedMs * 10.0));
             if (bufferedMs < _targetFillMs * 0.8)
             {
                 Array.Clear(buffer, offset, outFrames * _channels);
@@ -102,12 +124,13 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
 
         // Windows WASAPI loopback stops delivering packets when the source endpoint is silent.
         // Freeze the PI drift loop during silence and re-preroll cleanly when playback resumes.
-        if (_allowLoopbackSilence && bufferedMs < 1.0)
+        if (_allowLoopbackSilence && bufferedMs < 0.75)
         {
             _silenceMs += blockMs;
             _integralErrorMs *= 0.98;
             Volatile.Write(ref _driftPpm, 0);
-            if (_silenceMs > 120.0)
+            Volatile.Write(ref _fillTenthsMs, 0);
+            if (_silenceMs > 100.0)
             {
                 ResetHistory();
                 _prerollActive = true;
@@ -117,39 +140,42 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         }
         _silenceMs = 0.0;
 
-        // Emergency safety valve only for massive stalls (e.g., PC sleep/wake or debugger pause).
+        // Tight drift safety valve: if a Windows stall or wake pushes one branch far behind
+        // its sibling outputs, snap it right back into alignment instead of echoing.
         if (bufferedMs > _overflowTrimMs)
         {
             _queue.ClearBuffer();
             ResetHistory();
             _prerollActive = true;
             Interlocked.Increment(ref _trimCount);
+            Volatile.Write(ref _fillTenthsMs, 0);
             Array.Clear(buffer, offset, outFrames * _channels);
             return outFrames * _channels;
         }
 
-        // Smooth instantaneous fill level to reject normal OS timer/callback jitter.
-        double alpha = Math.Clamp(blockMs / 180.0, 0.02, 0.15);
+        // Smooth instantaneous fill level to reject normal OS timer/callback jitter while staying responsive.
+        double alpha = Math.Clamp(blockMs / 95.0, 0.03, 0.22);
         _smoothedFillMs += alpha * (bufferedMs - _smoothedFillMs);
+        Volatile.Write(ref _fillTenthsMs, (int)Math.Round(_smoothedFillMs * 10.0));
 
         double errorMs = _smoothedFillMs - _targetFillMs;
         double absError = Math.Abs(errorMs);
 
         double correction;
-        if (absError <= DeadbandMs)
+        if (absError <= _deadbandMs)
         {
-            // Inside deadband: slowly bleed integral term so pitch stays rock steady.
-            _integralErrorMs *= 0.995;
-            correction = _integralErrorMs * 0.000004;
+            // Inside tight deadband: hold steady crystal-matched ratio with gentle integral bleed.
+            _integralErrorMs *= 0.996;
+            correction = _integralErrorMs * 0.000006;
         }
         else
         {
-            double signedError = errorMs > 0 ? errorMs - DeadbandMs : errorMs + DeadbandMs;
-            _integralErrorMs = Math.Clamp(_integralErrorMs + signedError * (blockMs / 1000.0), -250.0, 250.0);
+            double signedError = errorMs > 0 ? errorMs - _deadbandMs : errorMs + _deadbandMs;
+            _integralErrorMs = Math.Clamp(_integralErrorMs + signedError * (blockMs / 1000.0), -180.0, 180.0);
 
-            // Proportional + gentle integral:
-            // +10 ms excess fill -> ~+0.0004 (+400 ppm) faster consumption to smoothly recenter buffer.
-            correction = (signedError * 0.00004) + (_integralErrorMs * 0.000006);
+            // Responsive yet transparent phase-locking loop:
+            // +1 ms excess fill -> ~+75 ppm (~0.13 cents, inaudible) smoothly pulling siblings together.
+            correction = (signedError * 0.000075) + (_integralErrorMs * 0.000010);
         }
 
         correction = Math.Clamp(correction, -MaxCorrectionRatio, MaxCorrectionRatio);

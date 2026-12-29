@@ -132,7 +132,8 @@
                                       Width="82"
                                       ItemsSource="{Binding LatencyOptions}"
                                       SelectedItem="{Binding SelectedLatencyMs, Mode=TwoWay}"
-                                      ItemStringFormat="{}{0} ms" />
+                                      ItemStringFormat="{}{0} ms"
+                                      ToolTip="Lower values reduce delay between outputs (5–15 ms ultra-low). Each device automatically uses the lowest period its Windows driver supports." />
                         </DockPanel>
 
                         <CheckBox IsChecked="{Binding FeedbackGuardEnabled, Mode=TwoWay}"
