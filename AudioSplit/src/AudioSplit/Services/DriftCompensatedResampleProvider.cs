@@ -27,6 +27,7 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
     private readonly double _nominalRatio;
     private readonly double _targetFillMs;
     private readonly double _overflowTrimMs;
+    private readonly bool _allowLoopbackSilence;
     private readonly WaveFormat _outputFormat;
 
     // Interleaved float ring of recently pulled input frames for 4-point Hermite interpolation.
@@ -41,6 +42,7 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
     // PI controller state for smooth drift tracking.
     private double _smoothedFillMs;
     private double _integralErrorMs;
+    private double _silenceMs;
     private bool _prerollActive = true;
     private int _driftPpm;
     private int _trimCount;
@@ -54,7 +56,8 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         ISampleProvider source,
         BufferedWaveProvider queue,
         int outputSampleRate,
-        double targetFillMs)
+        double targetFillMs,
+        bool allowLoopbackSilence = false)
     {
         if (source.WaveFormat.Encoding != WaveFormatEncoding.IeeeFloat)
             throw new ArgumentException("Source must provide 32-bit IEEE float samples.", nameof(source));
@@ -67,6 +70,7 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         _nominalRatio = (double)_inputSampleRate / _outputSampleRate;
         _targetFillMs = Math.Max(25.0, targetFillMs);
         _overflowTrimMs = Math.Max(_targetFillMs * 3.0, queue.BufferDuration.TotalMilliseconds * 0.85);
+        _allowLoopbackSilence = allowLoopbackSilence;
         _outputFormat = WaveFormat.CreateIeeeFloatWaveFormat(outputSampleRate, _channels);
         _history = new float[HistoryCapacityFrames * _channels];
         _smoothedFillMs = _targetFillMs;
@@ -79,9 +83,10 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
             return 0;
 
         double bufferedMs = _queue.BufferedDuration.TotalMilliseconds;
+        double blockMs = (outFrames * 1000.0) / _outputSampleRate;
 
-        // Wait until the queue reaches ~80% of target fill on startup so the branch does not
-        // immediately underrun or trigger aggressive negative drift correction at 0 ms.
+        // Wait until the queue reaches ~80% of target fill on startup (or after loopback silence)
+        // so the branch does not immediately underrun or trigger aggressive negative drift correction at 0 ms.
         if (_prerollActive)
         {
             if (bufferedMs < _targetFillMs * 0.8)
@@ -90,9 +95,27 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
                 return outFrames * _channels;
             }
             _prerollActive = false;
+            _silenceMs = 0.0;
             _smoothedFillMs = bufferedMs;
             _integralErrorMs = 0.0;
         }
+
+        // Windows WASAPI loopback stops delivering packets when the source endpoint is silent.
+        // Freeze the PI drift loop during silence and re-preroll cleanly when playback resumes.
+        if (_allowLoopbackSilence && bufferedMs < 1.0)
+        {
+            _silenceMs += blockMs;
+            _integralErrorMs *= 0.98;
+            Volatile.Write(ref _driftPpm, 0);
+            if (_silenceMs > 120.0)
+            {
+                ResetHistory();
+                _prerollActive = true;
+            }
+            Array.Clear(buffer, offset, outFrames * _channels);
+            return outFrames * _channels;
+        }
+        _silenceMs = 0.0;
 
         // Emergency safety valve only for massive stalls (e.g., PC sleep/wake or debugger pause).
         if (bufferedMs > _overflowTrimMs)
@@ -106,7 +129,6 @@ public sealed class DriftCompensatedResampleProvider : ISampleProvider
         }
 
         // Smooth instantaneous fill level to reject normal OS timer/callback jitter.
-        double blockMs = (outFrames * 1000.0) / _outputSampleRate;
         double alpha = Math.Clamp(blockMs / 180.0, 0.02, 0.15);
         _smoothedFillMs += alpha * (bufferedMs - _smoothedFillMs);
 

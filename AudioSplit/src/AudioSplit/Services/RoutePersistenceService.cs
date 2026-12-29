@@ -10,6 +10,9 @@ public sealed class AppSettingsConfig
     public bool FeedbackGuardEnabled { get; set; } = true;
     public string? LastSelectedInputDeviceId { get; set; }
     public List<SavedInputRoute> SavedInputRoutes { get; set; } = new();
+    public string? LastSelectedSplitSourceDeviceId { get; set; }
+    public List<SavedOutputSplitRoute> SavedOutputSplitRoutes { get; set; } = new();
+    public List<OutputSplitGroup> SavedOutputSplitGroups { get; set; } = new();
 }
 
 /// <summary>

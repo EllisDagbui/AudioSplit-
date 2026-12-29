@@ -37,12 +37,14 @@ public partial class App : Application
         {
             var deviceService = new AudioDeviceService();
             var routingEngine = new AudioInputRoutingEngine(deviceService);
+            var outputSplitterEngine = new OutputSplitterEngine(deviceService);
             var sessionService = new AudioSessionService(deviceService);
             var persistenceService = new RoutePersistenceService();
 
             _mainViewModel = new MainViewModel(
                 deviceService,
                 routingEngine,
+                outputSplitterEngine,
                 sessionService,
                 persistenceService,
                 Dispatcher);
