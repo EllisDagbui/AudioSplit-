@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>AudioSplit</RootNamespace>
+    <AssemblyName>AudioSplit</AssemblyName>
+    <Product>AudioSplit Audio Router</Product>
+    <Company>AudioSplit</Company>
+    <Description>Windows desktop audio-routing application using Core Audio, WASAPI, and Windows Audio Session APIs.</Description>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <!--
+    Explicitly reference only NAudio.Core and NAudio.Wasapi (drops unused NAudio.WinForms, WinMM, Asio, Midi).
+    Version 2.2.1 targets netstandard2.0/net6.0-windows and is consumed on net10.0-windows via fallback
+    (NoWarn="NU1701" suppresses expected fallback warnings).
+    Note: NAudio 3.x (e.g., 3.4.0) is the native .NET 9/10 major version, with breaking Span<T> and
+    WasapiPlayer/WasapiRecorder API changes documented in README.md.
+  -->
+  <ItemGroup>
+    <PackageReference Include="NAudio.Core" Version="2.2.1" NoWarn="NU1701" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" NoWarn="NU1701" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,6 @@
+{
+  "name": "PairPlayClone",
+  "description": "Windows C# .NET 10 LTS WPF desktop audio-routing application using Core Audio, WASAPI, and Audio Session APIs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
