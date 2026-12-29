@@ -138,13 +138,21 @@ public sealed class AudioSessionInfo : ObservableObject
     }
 }
 
-public sealed class OutputChoiceOption
+public sealed class OutputChoiceOption : ObservableObject
 {
+    private string _displayName = string.Empty;
+
     public string? DeviceId { get; init; }
     public string SelectionKey => string.IsNullOrWhiteSpace(DeviceId)
         ? AudioSessionInfo.SystemDefaultSelectionKey
         : DeviceId;
-    public required string DisplayName { get; init; }
+
+    public required string DisplayName
+    {
+        get => _displayName;
+        set => SetProperty(ref _displayName, value);
+    }
+
     public bool IsSystemDefaultOption => string.IsNullOrWhiteSpace(DeviceId);
 
     public override string ToString() => DisplayName;

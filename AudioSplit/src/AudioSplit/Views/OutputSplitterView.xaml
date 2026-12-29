@@ -6,11 +6,13 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
         <!-- Section Header -->
-        <DockPanel Grid.Row="0" Margin="0,0,0,16">
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                 <CheckBox IsChecked="{Binding AutoAlignOutputs, Mode=TwoWay}"
                           Content="Auto-align"
@@ -18,7 +20,7 @@
                           Foreground="{StaticResource TextSecondaryBrush}"
                           Margin="0,0,12,0"
                           VerticalAlignment="Center"
-                          ToolTip="Automatically aligns faster wired outputs to match the slowest reported output device period. Use the Delay slider below for Bluetooth wireless offset." />
+                          ToolTip="Automatically aligns faster wired outputs to match the slowest reported device period. Use Delay for Bluetooth offset." />
                 <Button Style="{StaticResource SecondaryButton}"
                         Command="{Binding ResyncSplitRoutesCommand}"
                         Content="Re-sync"
@@ -30,44 +32,112 @@
                         Margin="0,0,8,0" />
                 <Button Style="{StaticResource SecondaryButton}"
                         Command="{Binding RefreshDevicesCommand}"
-                        Content="Refresh Devices" />
+                        Content="Refresh" />
             </StackPanel>
             <StackPanel>
                 <TextBlock Text="Output Splitter" FontSize="22" FontWeight="Bold" />
-                <TextBlock Text="Send your full PC audio — or just one app — to multiple speakers, headphones, or Bluetooth devices at the same time. Your main output keeps playing normally."
+                <TextBlock Text="Send system audio, your VB-Cable Hub, or a single app to multiple outputs with independent volume, mute, EQ, balance, and live stereo meters."
                            Foreground="{StaticResource TextSecondaryBrush}"
-                           Margin="0,3,0,0" />
+                           Margin="0,2,0,0" />
             </StackPanel>
         </DockPanel>
 
+        <!-- Virtual Hub Mode Banner (VB-Cable for Windows Win+Ctrl+V Sound Output Picker) -->
+        <Border Grid.Row="1"
+                CornerRadius="9"
+                Padding="14,10"
+                Margin="0,0,0,10"
+                BorderThickness="1">
+            <Border.Style>
+                <Style TargetType="Border">
+                    <Setter Property="Background" Value="{StaticResource BgCardBrush}" />
+                    <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}" />
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsVirtualHubActive}" Value="True">
+                            <Setter Property="Background" Value="{StaticResource AccentSoftBrush}" />
+                            <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Style="{StaticResource SecondaryButton}"
+                            Content="Restore Previous Default"
+                            Command="{Binding RestorePreviousDefaultCommand}"
+                            Visibility="{Binding CanRestorePreviousDefault, Converter={StaticResource BoolToVis}}"
+                            Margin="0,0,8,0"
+                            Padding="10,5"
+                            FontSize="11.5" />
+                    <Button Style="{StaticResource PrimaryButton}"
+                            Content="Use as AudioSplit Hub"
+                            Command="{Binding EnableVirtualHubCommand}"
+                            Visibility="{Binding IsVirtualHubDetected, Converter={StaticResource BoolToVis}}"
+                            Padding="12,6"
+                            FontSize="12" />
+                </StackPanel>
+
+                <StackPanel VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Background="{StaticResource AccentBrush}"
+                                CornerRadius="4"
+                                Padding="6,1"
+                                Margin="0,0,8,0"
+                                Visibility="{Binding IsVirtualHubActive, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="HUB ACTIVE" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
+                        </Border>
+                        <TextBlock Text="Windows Sound Output Hub:"
+                                   FontWeight="SemiBold"
+                                   FontSize="12.5"
+                                   Margin="0,0,6,0" />
+                        <TextBlock Text="{Binding VirtualHubName}"
+                                   FontWeight="Bold"
+                                   FontSize="12.5"
+                                   Foreground="{StaticResource AccentBrush}" />
+                    </StackPanel>
+                    <TextBlock Text="Pick CABLE Input in Windows Sound output (Win+Ctrl+V) or click 'Use as AudioSplit Hub' to send all PC audio into AudioSplit without speaker echo."
+                               FontSize="11"
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               Margin="0,2,12,0"
+                               TextWrapping="Wrap"
+                               Visibility="{Binding IsVirtualHubDetected, Converter={StaticResource BoolToVis}}" />
+                    <TextBlock Text="Install VB-Audio Virtual Cable for instant Hub routing in Win+Ctrl+V, or see VIRTUAL_DRIVER_BLUEPRINT.md for building a dedicated signed AudioSplit kernel driver."
+                               FontSize="11"
+                               Foreground="{StaticResource TextMutedBrush}"
+                               Margin="0,2,12,0"
+                               TextWrapping="Wrap"
+                               Visibility="{Binding IsVirtualHubDetected, Converter={StaticResource InvBoolToVis}}" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
         <!-- Split Builder Card -->
-        <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+        <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="14,12" Margin="0,0,0,10">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="310" />
+                    <ColumnDefinition Width="290" />
                     <ColumnDefinition Width="24" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="14" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Step 1: Choose Source Mode + Source -->
+                <!-- Step 1: Source Mode + Source -->
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="1. WHAT TO MIRROR"
-                               FontSize="10.5"
+                    <TextBlock Text="1. WHAT TO SPLIT"
+                               FontSize="10"
                                FontWeight="Bold"
                                Foreground="{StaticResource TextMutedBrush}"
-                               Margin="0,0,0,8" />
+                               Margin="0,0,0,6" />
 
-                    <!-- Source Mode Switch -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                        <RadioButton Content="System Audio"
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                        <RadioButton Content="System / Hub"
                                      GroupName="SplitSourceMode"
                                      IsChecked="{Binding IsSplitDeviceMode, Mode=TwoWay}"
                                      Foreground="{StaticResource TextPrimaryBrush}"
                                      FontWeight="SemiBold"
                                      FontSize="12"
-                                     Margin="0,0,16,0"
+                                     Margin="0,0,14,0"
                                      Cursor="Hand" />
                         <RadioButton Content="Single App"
                                      GroupName="SplitSourceMode"
@@ -78,46 +148,27 @@
                                      Cursor="Hand" />
                     </StackPanel>
 
-                    <!-- System Audio Device Picker -->
                     <StackPanel Visibility="{Binding IsSplitDeviceMode, Converter={StaticResource BoolToVis}}">
                         <ComboBox ItemsSource="{Binding OutputDevices}"
                                   SelectedItem="{Binding SplitSourceDevice, Mode=TwoWay}"
                                   DisplayMemberPath="FriendlyName"
-                                  Height="36" />
+                                  Height="34" />
                         <TextBlock Text="{Binding SplitSourceDevice.FormatSummary, FallbackValue='No output device selected'}"
-                                   FontSize="11.5"
-                                   Foreground="{StaticResource TextMutedBrush}"
-                                   Margin="2,6,0,0" />
-                        <TextBlock Text="Your main speakers keep playing — extra devices receive a live copy."
                                    FontSize="11"
                                    Foreground="{StaticResource TextMutedBrush}"
-                                   TextWrapping="Wrap"
-                                   Margin="2,3,0,0" />
+                                   Margin="2,4,0,0" />
                     </StackPanel>
 
-                    <!-- Individual App Picker -->
                     <StackPanel Visibility="{Binding IsSplitAppMode, Converter={StaticResource BoolToVis}}">
                         <ComboBox ItemsSource="{Binding MirrorableApps}"
                                   SelectedItem="{Binding SelectedSplitApp, Mode=TwoWay}"
                                   DisplayMemberPath="DisplayName"
-                                  Height="36" />
-                        <TextBlock Text="{Binding SelectedSplitApp.CurrentOutputDeviceName, StringFormat='Currently playing on: {0}', FallbackValue='Play audio in an app, then click Refresh Devices'}"
-                                   FontSize="11.5"
+                                  Height="34" />
+                        <TextBlock Text="{Binding SelectedSplitApp.CurrentOutputDeviceName, StringFormat='Playing on: {0}', FallbackValue='Play audio in an app, then click Refresh'}"
+                                   FontSize="11"
                                    Foreground="{StaticResource TextMutedBrush}"
                                    TextTrimming="CharacterEllipsis"
-                                   Margin="2,6,0,0" />
-                        <TextBlock Text="Requires Windows 10 Build 20348+ or Windows 11."
-                                   FontSize="11"
-                                   Foreground="{StaticResource WarningAmberBrush}"
-                                   TextWrapping="Wrap"
-                                   Margin="2,3,0,0"
-                                   Visibility="{Binding IsAppMirroringSupported, Converter={StaticResource InvBoolToVis}}" />
-                        <TextBlock Text="Only this app's audio is copied — other apps stay on their normal output."
-                                   FontSize="11"
-                                   Foreground="{StaticResource TextMutedBrush}"
-                                   TextWrapping="Wrap"
-                                   Margin="2,3,0,0"
-                                   Visibility="{Binding IsAppMirroringSupported, Converter={StaticResource BoolToVis}}" />
+                                   Margin="2,4,0,0" />
                     </StackPanel>
                 </StackPanel>
 
@@ -128,16 +179,16 @@
                            Foreground="{StaticResource AccentBrush}"
                            HorizontalAlignment="Center"
                            VerticalAlignment="Center"
-                           Margin="0,10,0,0" />
+                           Margin="0,12,0,0" />
 
-                <!-- Step 2: Select Extra Output Devices -->
+                <!-- Step 2: Target Outputs -->
                 <StackPanel Grid.Column="2">
-                    <TextBlock Text="2. EXTRA OUTPUT DEVICES (SELECT ONE OR MULTIPLE)"
-                               FontSize="10.5"
+                    <TextBlock Text="2. OUTPUT DEVICES (CHECK ONE OR MULTIPLE)"
+                               FontSize="10"
                                FontWeight="Bold"
                                Foreground="{StaticResource TextMutedBrush}"
-                               Margin="0,0,0,8" />
-                    <ScrollViewer MaxHeight="116" VerticalScrollBarVisibility="Auto">
+                               Margin="0,0,0,6" />
+                    <ScrollViewer MaxHeight="76" VerticalScrollBarVisibility="Auto">
                         <ItemsControl ItemsSource="{Binding SplitTargetsForNewRoute}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
@@ -150,13 +201,13 @@
                                             BorderBrush="{StaticResource BorderSubtleBrush}"
                                             BorderThickness="1"
                                             CornerRadius="6"
-                                            Padding="9,5"
-                                            Margin="0,0,8,6">
+                                            Padding="8,4"
+                                            Margin="0,0,7,5">
                                         <Border.Style>
                                             <Style TargetType="Border">
                                                 <Style.Triggers>
                                                     <DataTrigger Binding="{Binding IsSourceDevice}" Value="True">
-                                                        <Setter Property="Opacity" Value="0.45" />
+                                                        <Setter Property="Opacity" Value="0.4" />
                                                     </DataTrigger>
                                                 </Style.Triggers>
                                             </Style>
@@ -164,9 +215,9 @@
                                         <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
                                                   IsEnabled="{Binding IsSourceDevice, Converter={StaticResource InvBool}}">
                                             <StackPanel Orientation="Horizontal">
-                                                <TextBlock Text="{Binding Device.FriendlyName}" MaxWidth="210" TextTrimming="CharacterEllipsis" />
-                                                <TextBlock Text=" (main)"
-                                                           FontSize="11"
+                                                <TextBlock Text="{Binding Device.FriendlyName}" MaxWidth="200" TextTrimming="CharacterEllipsis" FontSize="12" />
+                                                <TextBlock Text=" (source)"
+                                                           FontSize="10.5"
                                                            Foreground="{StaticResource TextMutedBrush}"
                                                            Visibility="{Binding IsSourceDevice, Converter={StaticResource BoolToVis}}" />
                                             </StackPanel>
@@ -178,44 +229,43 @@
                     </ScrollViewer>
                 </StackPanel>
 
-                <!-- Step 3: Start Mirroring -->
+                <!-- Step 3: Start -->
                 <Button Grid.Column="4"
                         Style="{StaticResource PrimaryButton}"
                         Command="{Binding AddAndStartSplitRoutesCommand}"
                         Content="Mirror &amp; Start"
                         VerticalAlignment="Center"
-                        Padding="18,11" />
+                        Padding="16,10" />
             </Grid>
         </Border>
 
         <!-- Saved Split Groups Bar -->
-        <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="12,10" Margin="0,0,0,14">
+        <Border Grid.Row="3" Style="{StaticResource CardBorder}" Padding="12,8" Margin="0,0,0,10">
             <DockPanel LastChildFill="True">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBox Width="170"
+                    <TextBox Width="160"
                              Text="{Binding NewSplitGroupName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                              Margin="8,0,8,0"
-                             ToolTip="Name this group (e.g. Movie Night) to restore all targets, volumes, and delays with one click." />
+                             Padding="8,4"
+                             ToolTip="Save current routes, volumes, delays, EQ, and balance as a reusable group." />
                     <Button Style="{StaticResource SecondaryButton}"
                             Command="{Binding SaveSplitGroupCommand}"
                             Content="Save Group"
-                            Padding="12,6"
-                            FontSize="12" />
+                            Padding="11,5"
+                            FontSize="11.5" />
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="SPLIT GROUPS"
-                               FontSize="10.5"
+                    <TextBlock Text="GROUPS"
+                               FontSize="10"
                                FontWeight="Bold"
                                Foreground="{StaticResource TextMutedBrush}"
-                               Margin="0,0,12,0" />
-
-                    <TextBlock Text="Configure routes below, then name &amp; save as a reusable group."
-                               FontSize="11.5"
+                               Margin="0,0,10,0" />
+                    <TextBlock Text="Configure outputs below, then save as a group."
+                               FontSize="11"
                                Foreground="{StaticResource TextMutedBrush}"
                                Visibility="{Binding SavedSplitGroups.Count, Converter={StaticResource ZeroIntToVis}}" />
-
-                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxWidth="620">
+                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxWidth="560">
                         <ItemsControl ItemsSource="{Binding SavedSplitGroups}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
@@ -228,31 +278,31 @@
                                             BorderBrush="{StaticResource BorderSubtleBrush}"
                                             BorderThickness="1"
                                             CornerRadius="6"
-                                            Padding="9,4"
-                                            Margin="0,0,8,0">
+                                            Padding="8,3"
+                                            Margin="0,0,7,0">
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <StackPanel Margin="0,0,8,0">
-                                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" />
-                                                <TextBlock Text="{Binding Summary}" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
+                                            <StackPanel Margin="0,0,7,0">
+                                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="11.5" />
+                                                <TextBlock Text="{Binding Summary}" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" />
                                             </StackPanel>
                                             <Button Style="{StaticResource PrimaryButton}"
                                                     Content="Start"
-                                                    Padding="8,3"
-                                                    FontSize="11"
-                                                    Margin="0,0,4,0"
+                                                    Padding="7,2"
+                                                    FontSize="10.5"
+                                                    Margin="0,0,3,0"
                                                     Command="{Binding DataContext.StartSplitGroupCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     CommandParameter="{Binding}" />
                                             <Button Style="{StaticResource SecondaryButton}"
                                                     Content="Load"
-                                                    Padding="7,3"
-                                                    FontSize="11"
-                                                    Margin="0,0,4,0"
+                                                    Padding="6,2"
+                                                    FontSize="10.5"
+                                                    Margin="0,0,3,0"
                                                     Command="{Binding DataContext.LoadSplitGroupCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     CommandParameter="{Binding}" />
                                             <Button Style="{StaticResource DangerButton}"
                                                     Content="×"
-                                                    Padding="6,2"
-                                                    FontSize="11"
+                                                    Padding="5,1"
+                                                    FontSize="10.5"
                                                     ToolTip="Delete saved group"
                                                     Command="{Binding DataContext.DeleteSplitGroupCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     CommandParameter="{Binding}" />
@@ -266,69 +316,468 @@
             </DockPanel>
         </Border>
 
-        <!-- Active & Configured Mirror Routes -->
-        <Grid Grid.Row="3">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
+        <!-- Pinned Master Output Strip + Card / Mixer View Toggle -->
+        <Border Grid.Row="4"
+                Background="#181013"
+                BorderBrush="{StaticResource AccentSoftBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="9"
+                Padding="14,9"
+                Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="48" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
 
-            <DockPanel Grid.Row="0" Margin="0,0,0,10">
-                <TextBlock Text="CONFIGURED OUTPUT SPLITS"
-                           FontSize="11"
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Background="{StaticResource AccentBrush}" Width="4" Height="22" CornerRadius="2" Margin="0,0,8,0" />
+                    <StackPanel>
+                        <TextBlock Text="MASTER" FontSize="11" FontWeight="Bold" Foreground="#FCA5A5" />
+                        <TextBlock Text="All splits" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
+                    </StackPanel>
+                </StackPanel>
+
+                <Slider Grid.Column="2"
+                        Style="{StaticResource VolumeSlider}"
+                        Minimum="0"
+                        Maximum="1.5"
+                        Value="{Binding MasterVolume, Mode=TwoWay}" />
+
+                <TextBlock Grid.Column="3"
+                           Text="{Binding MasterVolume, Converter={StaticResource VolumeToPercent}}"
+                           FontSize="12"
                            FontWeight="Bold"
-                           Foreground="{StaticResource TextMutedBrush}" />
-                <TextBlock DockPanel.Dock="Right"
+                           HorizontalAlignment="Right" />
+
+                <ToggleButton Grid.Column="4"
+                              Style="{StaticResource MuteToggle}"
+                              IsChecked="{Binding MasterMuted, Mode=TwoWay}"
+                              Content="{Binding MasterMuted, Converter={StaticResource MuteToLabel}}"
+                              MinWidth="64"
+                              Margin="8,0,0,0" />
+
+                <!-- Master Stereo L/R Peak Meter -->
+                <StackPanel Grid.Column="6" VerticalAlignment="Center">
+                    <Border x:Name="MasterMeterL" Height="5" Background="{StaticResource BgInputBrush}" CornerRadius="2.5" Margin="0,0,0,2" ClipToBounds="True">
+                        <Border HorizontalAlignment="Left" CornerRadius="2.5" Background="{Binding MasterPeakLeft, Converter={StaticResource PeakToBrush}}">
+                            <Border.Width>
+                                <MultiBinding Converter="{StaticResource PeakToWidth}">
+                                    <Binding Path="MasterPeakLeft" />
+                                    <Binding ElementName="MasterMeterL" Path="ActualWidth" />
+                                </MultiBinding>
+                            </Border.Width>
+                        </Border>
+                    </Border>
+                    <Border x:Name="MasterMeterR" Height="5" Background="{StaticResource BgInputBrush}" CornerRadius="2.5" ClipToBounds="True">
+                        <Border HorizontalAlignment="Left" CornerRadius="2.5" Background="{Binding MasterPeakRight, Converter={StaticResource PeakToBrush}}">
+                            <Border.Width>
+                                <MultiBinding Converter="{StaticResource PeakToWidth}">
+                                    <Binding Path="MasterPeakRight" />
+                                    <Binding ElementName="MasterMeterR" Path="ActualWidth" />
+                                </MultiBinding>
+                            </Border.Width>
+                        </Border>
+                    </Border>
+                </StackPanel>
+
+                <TextBlock Grid.Column="8"
                            Text="{Binding ActiveSplitCount, StringFormat='{}{0} active'}"
                            FontSize="12"
                            Foreground="{StaticResource LiveGreenBrush}"
                            FontWeight="SemiBold" />
-            </DockPanel>
 
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                <Grid>
-                    <!-- Empty State -->
-                    <Border Style="{StaticResource CardBorder}"
-                            Padding="32"
-                            HorizontalAlignment="Stretch"
-                            VerticalAlignment="Top"
-                            Visibility="{Binding OutputSplitRoutes.Count, Converter={StaticResource ZeroIntToVis}}">
-                        <StackPanel HorizontalAlignment="Center">
-                            <TextBlock Text="No output splits configured yet"
-                                       FontSize="15"
-                                       FontWeight="SemiBold"
-                                       HorizontalAlignment="Center" />
-                            <TextBlock Text="Choose System Audio or a Single App above, check one or more extra speakers or headphones, and click Mirror &amp; Start."
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       Margin="0,6,0,0"
-                                       HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Border>
+                <!-- Card vs Mixer View Segmented Switch -->
+                <Border Grid.Column="10"
+                        Background="{StaticResource BgInputBrush}"
+                        BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="7"
+                        Padding="2">
+                    <StackPanel Orientation="Horizontal">
+                        <RadioButton Style="{StaticResource SegmentedToggleStyle}"
+                                     GroupName="SplitterViewMode"
+                                     Content="Cards"
+                                     IsChecked="{Binding IsSplitterCardView, Mode=TwoWay}" />
+                        <RadioButton Style="{StaticResource SegmentedToggleStyle}"
+                                     GroupName="SplitterViewMode"
+                                     Content="Mixer"
+                                     IsChecked="{Binding IsSplitterMixerView, Mode=TwoWay}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
 
-                    <!-- Split Route Cards -->
+        <!-- Output Channels Area (Cards OR Mixer) -->
+        <Grid Grid.Row="5">
+            <!-- Empty State -->
+            <Border Style="{StaticResource CardBorder}"
+                    Padding="32"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Top"
+                    Visibility="{Binding OutputSplitRoutes.Count, Converter={StaticResource ZeroIntToVis}}">
+                <StackPanel HorizontalAlignment="Center">
+                    <TextBlock Text="No output splits configured yet"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               HorizontalAlignment="Center" />
+                    <TextBlock Text="Activate your VB-Cable Hub or choose a source above, check one or more speakers/headphones, and click Mirror &amp; Start."
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               Margin="0,6,0,0"
+                               HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+
+            <!-- CARD VIEW -->
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          Visibility="{Binding IsSplitterCardView, Converter={StaticResource BoolToVis}}">
+
+                <ItemsControl ItemsSource="{Binding OutputSplitRoutes}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Style="{StaticResource CardBorder}" Margin="0,0,0,9" Padding="14,11">
+                                <StackPanel>
+                                    <!-- Top Row: Route Info + Actions -->
+                                    <DockPanel LastChildFill="True">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <ToggleButton Style="{StaticResource MuteToggle}"
+                                                          IsChecked="{Binding IsEqExpanded, Mode=TwoWay}"
+                                                          Content="EQ / Bal"
+                                                          Margin="0,0,6,0"
+                                                          Padding="9,5"
+                                                          ToolTip="Expand 3-band EQ (Bass / Mid / Treble) and Stereo Balance sliders." />
+
+                                            <ToggleButton Style="{StaticResource MuteToggle}"
+                                                          IsChecked="{Binding IsMuted, Mode=TwoWay}"
+                                                          Content="{Binding IsMuted, Converter={StaticResource MuteToLabel}}"
+                                                          MinWidth="60"
+                                                          Margin="0,0,6,0" />
+
+                                            <Button Command="{Binding DataContext.ToggleSplitRouteCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                    CommandParameter="{Binding}"
+                                                    MinWidth="62"
+                                                    Margin="0,0,6,0">
+                                                <Button.Style>
+                                                    <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                                        <Setter Property="Content" Value="Start" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsActive}" Value="True">
+                                                                <Setter Property="Content" Value="Stop" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Button.Style>
+                                            </Button>
+
+                                            <Button Style="{StaticResource DangerButton}"
+                                                    Content="Remove"
+                                                    Padding="9,6"
+                                                    Command="{Binding DataContext.RemoveSplitRouteCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                    CommandParameter="{Binding}" />
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Ellipse Width="9" Height="9"
+                                                         Fill="{Binding Status, Converter={StaticResource RouteStatusBrush}}"
+                                                         Margin="0,0,8,0" />
+                                                <Border Background="{StaticResource AccentSoftBrush}"
+                                                        BorderBrush="{StaticResource AccentSoftBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="5,1"
+                                                        Margin="0,0,8,0">
+                                                    <TextBlock Text="{Binding SourceKindBadge}"
+                                                               FontSize="9.5"
+                                                               FontWeight="Bold"
+                                                               Foreground="{StaticResource AccentBrush}" />
+                                                </Border>
+                                                <TextBlock Text="{Binding SourceDeviceName}" FontWeight="SemiBold" FontSize="13" MaxWidth="200" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="  →  " Foreground="{StaticResource AccentBrush}" FontWeight="Bold" />
+                                                <TextBlock Text="{Binding TargetDeviceName}" FontWeight="Bold" FontSize="13.5" />
+                                                <Border Background="#1E1618"
+                                                        CornerRadius="5"
+                                                        Padding="7,2"
+                                                        Margin="10,0,0,0">
+                                                    <TextBlock Text="{Binding Status, Converter={StaticResource RouteStatusText}}"
+                                                               FontSize="10.5"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{Binding Status, Converter={StaticResource RouteStatusBrush}}" />
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding StatusMessage}"
+                                                       FontSize="11"
+                                                       Foreground="{StaticResource TextMutedBrush}"
+                                                       Margin="17,2,0,0" />
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <!-- Middle Row: Volume + Delay + Stereo L/R Peak Meters -->
+                                    <Grid Margin="17,10,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="48" />
+                                            <ColumnDefinition Width="175" />
+                                            <ColumnDefinition Width="46" />
+                                            <ColumnDefinition Width="40" />
+                                            <ColumnDefinition Width="120" />
+                                            <ColumnDefinition Width="52" />
+                                            <ColumnDefinition Width="16" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <TextBlock Grid.Column="0" Text="Vol" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                        <Slider Grid.Column="1"
+                                                Style="{StaticResource VolumeSlider}"
+                                                Minimum="0"
+                                                Maximum="1.5"
+                                                Value="{Binding Volume, Mode=TwoWay}" />
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding Volume, Converter={StaticResource VolumeToPercent}}"
+                                                   FontSize="11.5"
+                                                   FontWeight="SemiBold"
+                                                   HorizontalAlignment="Right"
+                                                   Margin="0,0,10,0" />
+
+                                        <TextBlock Grid.Column="3" Text="Delay" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                        <Slider Grid.Column="4"
+                                                Style="{StaticResource VolumeSlider}"
+                                                Minimum="0"
+                                                Maximum="300"
+                                                SmallChange="5"
+                                                LargeChange="20"
+                                                Value="{Binding DelayMs, Mode=TwoWay}"
+                                                ToolTip="Lip-sync delay (0–300 ms) for aligning wired and Bluetooth devices." />
+                                        <TextBlock Grid.Column="5"
+                                                   Text="{Binding DelayMs, StringFormat='{}{0} ms'}"
+                                                   FontSize="11.5"
+                                                   FontWeight="SemiBold"
+                                                   HorizontalAlignment="Right" />
+
+                                        <Grid Grid.Column="7" VerticalAlignment="Center">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="14" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="L" FontSize="9" Foreground="{StaticResource TextMutedBrush}" />
+                                            <Border Grid.Row="0" Grid.Column="1" x:Name="CardMeterL" Height="6" Background="{StaticResource BgInputBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="3" Margin="0,0,0,2" ClipToBounds="True">
+                                                <Border HorizontalAlignment="Left" CornerRadius="2" Background="{Binding PeakLeft, Converter={StaticResource PeakToBrush}}">
+                                                    <Border.Width>
+                                                        <MultiBinding Converter="{StaticResource PeakToWidth}">
+                                                            <Binding Path="PeakLeft" />
+                                                            <Binding ElementName="CardMeterL" Path="ActualWidth" />
+                                                        </MultiBinding>
+                                                    </Border.Width>
+                                                </Border>
+                                            </Border>
+                                            <TextBlock Grid.Row="1" Grid.Column="0" Text="R" FontSize="9" Foreground="{StaticResource TextMutedBrush}" />
+                                            <Border Grid.Row="1" Grid.Column="1" x:Name="CardMeterR" Height="6" Background="{StaticResource BgInputBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="3" ClipToBounds="True">
+                                                <Border HorizontalAlignment="Left" CornerRadius="2" Background="{Binding PeakRight, Converter={StaticResource PeakToBrush}}">
+                                                    <Border.Width>
+                                                        <MultiBinding Converter="{StaticResource PeakToWidth}">
+                                                            <Binding Path="PeakRight" />
+                                                            <Binding ElementName="CardMeterR" Path="ActualWidth" />
+                                                        </MultiBinding>
+                                                    </Border.Width>
+                                                </Border>
+                                            </Border>
+                                        </Grid>
+                                    </Grid>
+
+                                    <!-- Expandable EQ & Stereo Balance Strip -->
+                                    <Border Background="{StaticResource BgInputBrush}"
+                                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="7"
+                                            Padding="12,8"
+                                            Margin="17,10,0,0"
+                                            Visibility="{Binding IsEqExpanded, Converter={StaticResource BoolToVis}}">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="16" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="16" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="16" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="12" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <StackPanel Grid.Column="0">
+                                                <DockPanel>
+                                                    <TextBlock Text="Bass (100 Hz)" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" />
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding BassDb, Converter={StaticResource DbToLabel}}" FontSize="10.5" FontWeight="SemiBold" />
+                                                </DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-12" Maximum="12" Value="{Binding BassDb, Mode=TwoWay}" />
+                                            </StackPanel>
+
+                                            <StackPanel Grid.Column="2">
+                                                <DockPanel>
+                                                    <TextBlock Text="Mid (1 kHz)" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" />
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding MidDb, Converter={StaticResource DbToLabel}}" FontSize="10.5" FontWeight="SemiBold" />
+                                                </DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-12" Maximum="12" Value="{Binding MidDb, Mode=TwoWay}" />
+                                            </StackPanel>
+
+                                            <StackPanel Grid.Column="4">
+                                                <DockPanel>
+                                                    <TextBlock Text="Treble (8 kHz)" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" />
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding TrebleDb, Converter={StaticResource DbToLabel}}" FontSize="10.5" FontWeight="SemiBold" />
+                                                </DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-12" Maximum="12" Value="{Binding TrebleDb, Mode=TwoWay}" />
+                                            </StackPanel>
+
+                                            <StackPanel Grid.Column="6">
+                                                <DockPanel>
+                                                    <TextBlock Text="Balance" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" />
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding Balance, Converter={StaticResource BalanceToLabel}}" FontSize="10.5" FontWeight="SemiBold" />
+                                                </DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-1" Maximum="1" SmallChange="0.05" Value="{Binding Balance, Mode=TwoWay}" />
+                                            </StackPanel>
+
+                                            <Button Grid.Column="8"
+                                                    Style="{StaticResource SecondaryButton}"
+                                                    Content="Reset"
+                                                    Padding="10,4"
+                                                    FontSize="11"
+                                                    VerticalAlignment="Center"
+                                                    Command="{Binding DataContext.ResetSplitEqCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                    CommandParameter="{Binding}" />
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+
+            <!-- MIXER VIEW (Side-by-Side Vertical Studio Channel Strips + Pinned Master Strip) -->
+            <Grid Visibility="{Binding IsSplitterMixerView, Converter={StaticResource BoolToVis}}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="148" />
+                </Grid.ColumnDefinitions>
+
+                <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
                     <ItemsControl ItemsSource="{Binding OutputSplitRoutes}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10" Padding="14,12">
-                                    <Grid>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                        </Grid.RowDefinitions>
+                                <Border Style="{StaticResource CardBorder}" Width="184" Padding="12,10" Margin="0,0,10,0">
+                                    <DockPanel LastChildFill="True">
+                                        <!-- Top: Device Header -->
+                                        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                            <DockPanel>
+                                                <Ellipse DockPanel.Dock="Right"
+                                                         Width="8" Height="8"
+                                                         Fill="{Binding Status, Converter={StaticResource RouteStatusBrush}}" />
+                                                <Border Background="{StaticResource AccentSoftBrush}"
+                                                        BorderBrush="{StaticResource AccentSoftBorderBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="4"
+                                                        Padding="5,1"
+                                                        HorizontalAlignment="Left">
+                                                    <TextBlock Text="{Binding SourceKindBadge}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
+                                                </Border>
+                                            </DockPanel>
+                                            <TextBlock Text="{Binding TargetDeviceName}"
+                                                       FontWeight="Bold"
+                                                       FontSize="12.5"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,4,0,1"
+                                                       ToolTip="{Binding TargetDeviceName}" />
+                                            <TextBlock Text="{Binding Status, Converter={StaticResource RouteStatusText}}"
+                                                       FontSize="10"
+                                                       Foreground="{Binding Status, Converter={StaticResource RouteStatusBrush}}" />
+                                        </StackPanel>
 
-                                        <!-- Top Row: Route Path, Status, Action Buttons -->
-                                        <DockPanel Grid.Row="0" LastChildFill="True">
-                                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                                <ToggleButton Style="{StaticResource MuteToggle}"
+                                        <!-- Bottom: Controls -->
+                                        <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                                            <TextBlock Text="{Binding Volume, Converter={StaticResource VolumeToPercent}}"
+                                                       FontSize="13"
+                                                       FontWeight="Bold"
+                                                       HorizontalAlignment="Center"
+                                                       Margin="0,0,0,6" />
+
+                                            <DockPanel Margin="0,0,0,4">
+                                                <TextBlock Text="Bal" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
+                                                <TextBlock DockPanel.Dock="Right" Text="{Binding Balance, Converter={StaticResource BalanceToLabel}}" FontSize="10" FontWeight="SemiBold" />
+                                            </DockPanel>
+                                            <Slider Style="{StaticResource EqSlider}" Minimum="-1" Maximum="1" SmallChange="0.05" Value="{Binding Balance, Mode=TwoWay}" Margin="0,0,0,4" />
+
+                                            <DockPanel Margin="0,0,0,4">
+                                                <TextBlock Text="Delay" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
+                                                <TextBlock DockPanel.Dock="Right" Text="{Binding DelayMs, StringFormat='{}{0} ms'}" FontSize="10" FontWeight="SemiBold" />
+                                            </DockPanel>
+                                            <Slider Style="{StaticResource EqSlider}" Minimum="0" Maximum="300" SmallChange="5" Value="{Binding DelayMs, Mode=TwoWay}" Margin="0,0,0,6" />
+
+                                            <StackPanel Visibility="{Binding IsEqExpanded, Converter={StaticResource BoolToVis}}" Margin="0,0,0,6">
+                                                <DockPanel><TextBlock Text="Bass" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" /><TextBlock DockPanel.Dock="Right" Text="{Binding BassDb, Converter={StaticResource DbToLabel}}" FontSize="9.5" /></DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-12" Maximum="12" Value="{Binding BassDb, Mode=TwoWay}" />
+                                                <DockPanel><TextBlock Text="Mid" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" /><TextBlock DockPanel.Dock="Right" Text="{Binding MidDb, Converter={StaticResource DbToLabel}}" FontSize="9.5" /></DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-12" Maximum="12" Value="{Binding MidDb, Mode=TwoWay}" />
+                                                <DockPanel><TextBlock Text="Treble" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" /><TextBlock DockPanel.Dock="Right" Text="{Binding TrebleDb, Converter={StaticResource DbToLabel}}" FontSize="9.5" /></DockPanel>
+                                                <Slider Style="{StaticResource EqSlider}" Minimum="-12" Maximum="12" Value="{Binding TrebleDb, Mode=TwoWay}" />
+                                                <Button Style="{StaticResource SecondaryButton}"
+                                                        Content="Reset EQ"
+                                                        Padding="6,2"
+                                                        FontSize="10"
+                                                        Margin="0,3,0,0"
+                                                        Command="{Binding DataContext.ResetSplitEqCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}" />
+                                            </StackPanel>
+
+                                            <Grid Margin="0,0,0,5">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="5" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <ToggleButton Grid.Column="0"
+                                                              Style="{StaticResource MuteToggle}"
                                                               IsChecked="{Binding IsMuted, Mode=TwoWay}"
                                                               Content="{Binding IsMuted, Converter={StaticResource MuteToLabel}}"
-                                                              MinWidth="64"
-                                                              Margin="0,0,8,0" />
+                                                              Padding="6,4"
+                                                              FontSize="11" />
+                                                <ToggleButton Grid.Column="2"
+                                                              Style="{StaticResource MuteToggle}"
+                                                              IsChecked="{Binding IsEqExpanded, Mode=TwoWay}"
+                                                              Content="EQ"
+                                                              Padding="9,4"
+                                                              FontSize="11" />
+                                            </Grid>
 
-                                                <Button Command="{Binding DataContext.ToggleSplitRouteCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="5" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Button Grid.Column="0"
+                                                        Command="{Binding DataContext.ToggleSplitRouteCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}"
-                                                        MinWidth="68"
-                                                        Margin="0,0,8,0">
+                                                        Padding="6,4"
+                                                        FontSize="11">
                                                     <Button.Style>
                                                         <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
                                                             <Setter Property="Content" Value="Start" />
@@ -340,122 +789,127 @@
                                                         </Style>
                                                     </Button.Style>
                                                 </Button>
-
-                                                <Button Style="{StaticResource DangerButton}"
-                                                        Content="Remove"
-                                                        Padding="10,6"
+                                                <Button Grid.Column="2"
+                                                        Style="{StaticResource DangerButton}"
+                                                        Content="×"
+                                                        Padding="8,4"
+                                                        FontSize="11"
+                                                        ToolTip="Remove output split"
                                                         Command="{Binding DataContext.RemoveSplitRouteCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}" />
-                                            </StackPanel>
+                                            </Grid>
+                                        </StackPanel>
 
-                                            <StackPanel>
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <Ellipse Width="9" Height="9"
-                                                             Fill="{Binding Status, Converter={StaticResource RouteStatusBrush}}"
-                                                             Margin="0,0,8,0" />
-                                                    <Border Background="#1B2A40"
-                                                            CornerRadius="4"
-                                                            Padding="5,1"
-                                                            Margin="0,0,8,0">
-                                                        <TextBlock Text="{Binding SourceKindBadge}"
-                                                                   FontSize="9.5"
-                                                                   FontWeight="Bold"
-                                                                   Foreground="{StaticResource AccentBrush}" />
-                                                    </Border>
-                                                    <TextBlock Text="{Binding SourceDeviceName}" FontWeight="SemiBold" FontSize="13.5" />
-                                                    <TextBlock Text="  →  " Foreground="{StaticResource AccentBrush}" FontWeight="Bold" />
-                                                    <TextBlock Text="{Binding TargetDeviceName}" FontWeight="SemiBold" FontSize="13.5" />
-                                                    <Border Background="#1F2937"
-                                                            CornerRadius="5"
-                                                            Padding="7,2"
-                                                            Margin="10,0,0,0">
-                                                        <TextBlock Text="{Binding Status, Converter={StaticResource RouteStatusText}}"
-                                                                   FontSize="11"
-                                                                   FontWeight="SemiBold"
-                                                                   Foreground="{Binding Status, Converter={StaticResource RouteStatusBrush}}" />
-                                                    </Border>
-                                                </StackPanel>
-                                                <TextBlock Text="{Binding StatusMessage}"
-                                                           FontSize="11.5"
-                                                           Foreground="{StaticResource TextMutedBrush}"
-                                                           Margin="17,3,0,0" />
-                                            </StackPanel>
-                                        </DockPanel>
-
-                                        <!-- Bottom Row: Volume + Optional Lip-Sync Delay + Real-time Peak Meter -->
-                                        <Grid Grid.Row="1" Margin="17,12,0,0">
+                                        <!-- Center: Vertical Fader + Tall Stereo L/R Peak Meters -->
+                                        <Grid MinHeight="120">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="52" />
-                                                <ColumnDefinition Width="190" />
-                                                <ColumnDefinition Width="52" />
-                                                <ColumnDefinition Width="42" />
-                                                <ColumnDefinition Width="130" />
-                                                <ColumnDefinition Width="56" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
 
-                                            <TextBlock Grid.Column="0" Text="Volume" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
-                                            <Slider Grid.Column="1"
-                                                    Style="{StaticResource VolumeSlider}"
-                                                    Minimum="0"
-                                                    Maximum="1.5"
+                                            <Slider Grid.Column="0"
+                                                    Style="{StaticResource VerticalVolumeSlider}"
                                                     Value="{Binding Volume, Mode=TwoWay}" />
-                                            <TextBlock Grid.Column="2"
-                                                       Text="{Binding Volume, Converter={StaticResource VolumeToPercent}}"
-                                                       FontSize="12"
-                                                       FontWeight="SemiBold"
-                                                       HorizontalAlignment="Right"
-                                                       Margin="0,0,14,0" />
 
-                                            <TextBlock Grid.Column="3"
-                                                       Text="Delay"
-                                                       FontSize="12"
-                                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                                       ToolTip="Optional delay (0–300 ms) to lip-sync wired outputs with slower Bluetooth speakers." />
-                                            <Slider Grid.Column="4"
-                                                    Style="{StaticResource VolumeSlider}"
-                                                    Minimum="0"
-                                                    Maximum="300"
-                                                    SmallChange="5"
-                                                    LargeChange="20"
-                                                    Value="{Binding DelayMs, Mode=TwoWay}"
-                                                    ToolTip="Optional delay (0–300 ms) to align wired outputs with Bluetooth devices." />
-                                            <TextBlock Grid.Column="5"
-                                                       Text="{Binding DelayMs, StringFormat='{}{0} ms'}"
-                                                       FontSize="12"
-                                                       FontWeight="SemiBold"
-                                                       HorizontalAlignment="Right"
-                                                       Margin="0,0,14,0" />
-
-                                            <!-- Live WASAPI Peak Meter -->
-                                            <Border Grid.Column="6"
-                                                    x:Name="MeterTrack"
-                                                    Height="8"
-                                                    Background="#0D1420"
-                                                    BorderBrush="{StaticResource BorderSubtleBrush}"
-                                                    BorderThickness="1"
-                                                    CornerRadius="4"
-                                                    VerticalAlignment="Center"
-                                                    ClipToBounds="True">
-                                                <Border HorizontalAlignment="Left"
-                                                        CornerRadius="3"
-                                                        Background="{Binding PeakLevel, Converter={StaticResource PeakToBrush}}">
-                                                    <Border.Width>
-                                                        <MultiBinding Converter="{StaticResource PeakToWidth}">
-                                                            <Binding Path="PeakLevel" />
-                                                            <Binding ElementName="MeterTrack" Path="ActualWidth" />
-                                                        </MultiBinding>
-                                                    </Border.Width>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="8,2,8,2">
+                                                <Border x:Name="MixMeterL" Width="12" Background="{StaticResource BgInputBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" Margin="0,0,4,0" ClipToBounds="True">
+                                                    <Border VerticalAlignment="Bottom" CornerRadius="3" Background="{Binding PeakLeft, Converter={StaticResource PeakToBrush}}">
+                                                        <Border.Height>
+                                                            <MultiBinding Converter="{StaticResource PeakToHeight}">
+                                                                <Binding Path="PeakLeft" />
+                                                                <Binding ElementName="MixMeterL" Path="ActualHeight" />
+                                                            </MultiBinding>
+                                                        </Border.Height>
+                                                    </Border>
                                                 </Border>
-                                            </Border>
+                                                <Border x:Name="MixMeterR" Width="12" Background="{StaticResource BgInputBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" ClipToBounds="True">
+                                                    <Border VerticalAlignment="Bottom" CornerRadius="3" Background="{Binding PeakRight, Converter={StaticResource PeakToBrush}}">
+                                                        <Border.Height>
+                                                            <MultiBinding Converter="{StaticResource PeakToHeight}">
+                                                                <Binding Path="PeakRight" />
+                                                                <Binding ElementName="MixMeterR" Path="ActualHeight" />
+                                                            </MultiBinding>
+                                                        </Border.Height>
+                                                    </Border>
+                                                </Border>
+                                            </StackPanel>
+
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Stretch" HorizontalAlignment="Left">
+                                                <TextBlock Text="150%" FontSize="9" Foreground="{StaticResource TextMutedBrush}" />
+                                            </StackPanel>
                                         </Grid>
-                                    </Grid>
+                                    </DockPanel>
                                 </Border>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
-                </Grid>
-            </ScrollViewer>
+                </ScrollViewer>
+
+                <!-- Pinned Vertical Master Strip -->
+                <Border Grid.Column="2"
+                        Background="#181013"
+                        BorderBrush="{StaticResource AccentBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="12,10">
+                    <DockPanel LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                            <TextBlock Text="MASTER" FontSize="12" FontWeight="Bold" Foreground="#FCA5A5" HorizontalAlignment="Center" />
+                            <TextBlock Text="All Split Outputs" FontSize="10" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" />
+                        </StackPanel>
+
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                            <TextBlock Text="{Binding MasterVolume, Converter={StaticResource VolumeToPercent}}"
+                                       FontSize="15"
+                                       FontWeight="Bold"
+                                       HorizontalAlignment="Center"
+                                       Margin="0,0,0,8" />
+                            <ToggleButton Style="{StaticResource MuteToggle}"
+                                          IsChecked="{Binding MasterMuted, Mode=TwoWay}"
+                                          Content="{Binding MasterMuted, Converter={StaticResource MuteToLabel}}"
+                                          Margin="0,0,0,6" />
+                            <Button Style="{StaticResource SecondaryButton}"
+                                    Command="{Binding ResyncSplitRoutesCommand}"
+                                    Content="Re-sync All"
+                                    Padding="8,5"
+                                    FontSize="11" />
+                        </StackPanel>
+
+                        <Grid MinHeight="140">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Slider Grid.Column="0"
+                                    Style="{StaticResource VerticalVolumeSlider}"
+                                    Value="{Binding MasterVolume, Mode=TwoWay}" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="8,2,0,2">
+                                <Border x:Name="PinMasterL" Width="13" Background="{StaticResource BgInputBrush}" BorderBrush="{StaticResource AccentSoftBorderBrush}" BorderThickness="1" CornerRadius="4" Margin="0,0,4,0" ClipToBounds="True">
+                                    <Border VerticalAlignment="Bottom" CornerRadius="3" Background="{Binding MasterPeakLeft, Converter={StaticResource PeakToBrush}}">
+                                        <Border.Height>
+                                            <MultiBinding Converter="{StaticResource PeakToHeight}">
+                                                <Binding Path="MasterPeakLeft" />
+                                                <Binding ElementName="PinMasterL" Path="ActualHeight" />
+                                            </MultiBinding>
+                                        </Border.Height>
+                                    </Border>
+                                </Border>
+                                <Border x:Name="PinMasterR" Width="13" Background="{StaticResource BgInputBrush}" BorderBrush="{StaticResource AccentSoftBorderBrush}" BorderThickness="1" CornerRadius="4" ClipToBounds="True">
+                                    <Border VerticalAlignment="Bottom" CornerRadius="3" Background="{Binding MasterPeakRight, Converter={StaticResource PeakToBrush}}">
+                                        <Border.Height>
+                                            <MultiBinding Converter="{StaticResource PeakToHeight}">
+                                                <Binding Path="MasterPeakRight" />
+                                                <Binding ElementName="PinMasterR" Path="ActualHeight" />
+                                            </MultiBinding>
+                                        </Border.Height>
+                                    </Border>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+                    </DockPanel>
+                </Border>
+            </Grid>
         </Grid>
     </Grid>
 </UserControl>

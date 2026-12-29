@@ -17,7 +17,10 @@
             <converters:NullToVisibilityConverter x:Key="NullToVis" />
             <converters:VolumeToPercentConverter x:Key="VolumeToPercent" />
             <converters:PeakToWidthConverter x:Key="PeakToWidth" />
+            <converters:PeakToHeightConverter x:Key="PeakToHeight" />
             <converters:PeakToBrushConverter x:Key="PeakToBrush" />
+            <converters:DbToLabelConverter x:Key="DbToLabel" />
+            <converters:BalanceToLabelConverter x:Key="BalanceToLabel" />
             <converters:RouteStatusToBrushConverter x:Key="RouteStatusBrush" />
             <converters:RouteStatusToTextConverter x:Key="RouteStatusText" />
             <converters:MuteToLabelConverter x:Key="MuteToLabel" />

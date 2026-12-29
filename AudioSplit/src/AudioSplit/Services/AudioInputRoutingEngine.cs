@@ -185,6 +185,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
     private readonly AudioDeviceService _deviceService;
     private readonly Dictionary<string, InputCapturePipeline> _pipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, OutputBranch> _branchesByRouteId = new(StringComparer.OrdinalIgnoreCase);
+    private OutputBranch[] _branchSnapshot = Array.Empty<OutputBranch>();
     private readonly object _sync = new();
     private int _targetLatencyMs = 40;
     private bool _feedbackGuardEnabled = true;
@@ -340,6 +341,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
                     pipeline.Branches.Add(branch);
                 }
                 _branchesByRouteId[route.RouteId] = branch;
+                Volatile.Write(ref _branchSnapshot, _branchesByRouteId.Values.ToArray());
                 branchRegistered = true;
 
                 wasapiOut.Play();
@@ -382,6 +384,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
             }
 
             _branchesByRouteId.Remove(route.RouteId);
+            Volatile.Write(ref _branchSnapshot, _branchesByRouteId.Values.ToArray());
             branchToDispose = branch;
 
             if (_pipelines.TryGetValue(route.InputDeviceId, out InputCapturePipeline? pipeline))
@@ -422,6 +425,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
         {
             branches = _branchesByRouteId.Values.ToList();
             _branchesByRouteId.Clear();
+            Volatile.Write(ref _branchSnapshot, Array.Empty<OutputBranch>());
 
             pipelines = _pipelines.Values.ToList();
             _pipelines.Clear();
@@ -446,25 +450,31 @@ public sealed class AudioInputRoutingEngine : IDisposable
 
     public void UpdateRouteVolumeAndMute(AudioInputRoute route)
     {
-        lock (_sync)
+        OutputBranch[] snap = Volatile.Read(ref _branchSnapshot);
+        for (int i = 0; i < snap.Length; i++)
         {
-            if (_branchesByRouteId.TryGetValue(route.RouteId, out OutputBranch? branch))
+            OutputBranch branch = snap[i];
+            if (string.Equals(branch.Route.RouteId, route.RouteId, StringComparison.OrdinalIgnoreCase))
+            {
                 branch.Processor.SetVolumeAndMute(route.Volume, route.IsMuted);
+                return;
+            }
         }
     }
 
     public void PollPeakMeters()
     {
-        bool updateStatusText = (++_statusPollCounter % 20) == 0; // ~1x/sec at 50 ms UI timer
+        bool updateStatusText = (++_statusPollCounter % 30) == 0; // ~1x/sec at ~33 ms UI timer
+        OutputBranch[] snap = Volatile.Read(ref _branchSnapshot);
 
-        lock (_sync)
+        for (int i = 0; i < snap.Length; i++)
         {
-            foreach (OutputBranch branch in _branchesByRouteId.Values)
-            {
-                branch.Route.PeakLevel = branch.Processor.ConsumePeakLevel();
-                if (updateStatusText && branch.Route.Status == RouteStatus.Active)
-                    branch.Route.StatusMessage = FormatLiveStatus(branch);
-            }
+            OutputBranch branch = snap[i];
+            float raw = branch.Processor.ConsumePeakLevel();
+            float smooth = raw >= branch.Route.PeakLevel ? raw : branch.Route.PeakLevel * 0.80f;
+            branch.Route.PeakLevel = smooth < 0.004f ? 0f : smooth;
+            if (updateStatusText && branch.Route.Status == RouteStatus.Active)
+                branch.Route.StatusMessage = FormatLiveStatus(branch);
         }
     }
 
@@ -637,6 +647,7 @@ public sealed class AudioInputRoutingEngine : IDisposable
                     }
                 }
                 _pipelines.Remove(inputDeviceId);
+                Volatile.Write(ref _branchSnapshot, _branchesByRouteId.Values.ToArray());
                 pipelineToDispose = pipeline;
             }
         }
@@ -711,6 +722,8 @@ public sealed class AudioInputRoutingEngine : IDisposable
                     }
                 }
             }
+
+            Volatile.Write(ref _branchSnapshot, _branchesByRouteId.Values.ToArray());
         }
 
         foreach (OutputBranch branch in branchesToDispose)

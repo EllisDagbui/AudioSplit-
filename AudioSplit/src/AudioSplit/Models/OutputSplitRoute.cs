@@ -13,7 +13,15 @@ public sealed class OutputSplitRoute : ObservableObject
     private float _volume = 1.0f;
     private bool _isMuted;
     private int _delayMs;
+    private float _bassDb;
+    private float _midDb;
+    private float _trebleDb;
+    private float _balance;
+    private bool _isEqExpanded;
+    private bool _isVirtualHub;
     private float _peakLevel;
+    private float _peakLeft;
+    private float _peakRight;
     private RouteStatus _status = RouteStatus.Stopped;
     private string? _statusMessage;
     private int _bufferLatencyMs;
@@ -48,7 +56,20 @@ public sealed class OutputSplitRoute : ObservableObject
         ? $"app:{SourceProcessId}"
         : $"dev:{SourceDeviceId}";
 
-    public string SourceKindBadge => SourceKind == SplitSourceKind.App ? "APP" : "SYSTEM";
+    public bool IsVirtualHub
+    {
+        get => _isVirtualHub;
+        set
+        {
+            if (SetProperty(ref _isVirtualHub, value))
+                OnPropertyChanged(nameof(SourceKindBadge));
+        }
+    }
+
+    public string SourceKindBadge => SourceKind == SplitSourceKind.App
+        ? "APP"
+        : (IsVirtualHub ? "HUB" : "SYSTEM");
+
     public bool IsAppSource => SourceKind == SplitSourceKind.App;
 
     public Action<OutputSplitRoute>? SettingsChanged { get; set; }
@@ -85,10 +106,129 @@ public sealed class OutputSplitRoute : ObservableObject
         }
     }
 
+    public float BassDb
+    {
+        get => _bassDb;
+        set
+        {
+            float clamped = Math.Clamp(value, -12f, 12f);
+            if (SetProperty(ref _bassDb, clamped))
+            {
+                OnPropertyChanged(nameof(HasCustomTone));
+                SettingsChanged?.Invoke(this);
+            }
+        }
+    }
+
+    public float MidDb
+    {
+        get => _midDb;
+        set
+        {
+            float clamped = Math.Clamp(value, -12f, 12f);
+            if (SetProperty(ref _midDb, clamped))
+            {
+                OnPropertyChanged(nameof(HasCustomTone));
+                SettingsChanged?.Invoke(this);
+            }
+        }
+    }
+
+    public float TrebleDb
+    {
+        get => _trebleDb;
+        set
+        {
+            float clamped = Math.Clamp(value, -12f, 12f);
+            if (SetProperty(ref _trebleDb, clamped))
+            {
+                OnPropertyChanged(nameof(HasCustomTone));
+                SettingsChanged?.Invoke(this);
+            }
+        }
+    }
+
+    /// <summary>Stereo balance from -1.0 (full Left) through 0.0 (Center) to +1.0 (full Right).</summary>
+    public float Balance
+    {
+        get => _balance;
+        set
+        {
+            float clamped = Math.Clamp(value, -1f, 1f);
+            if (SetProperty(ref _balance, clamped))
+            {
+                OnPropertyChanged(nameof(HasCustomTone));
+                SettingsChanged?.Invoke(this);
+            }
+        }
+    }
+
+    public bool HasCustomTone =>
+        MathF.Abs(_bassDb) > 0.05f ||
+        MathF.Abs(_midDb) > 0.05f ||
+        MathF.Abs(_trebleDb) > 0.05f ||
+        MathF.Abs(_balance) > 0.02f;
+
+    public bool IsEqExpanded
+    {
+        get => _isEqExpanded;
+        set => SetProperty(ref _isEqExpanded, value);
+    }
+
+    public void ResetEqAndBalance()
+    {
+        bool changed = false;
+        if (SetProperty(ref _bassDb, 0f, nameof(BassDb))) changed = true;
+        if (SetProperty(ref _midDb, 0f, nameof(MidDb))) changed = true;
+        if (SetProperty(ref _trebleDb, 0f, nameof(TrebleDb))) changed = true;
+        if (SetProperty(ref _balance, 0f, nameof(Balance))) changed = true;
+        if (changed)
+        {
+            OnPropertyChanged(nameof(HasCustomTone));
+            SettingsChanged?.Invoke(this);
+        }
+    }
+
     public float PeakLevel
     {
         get => _peakLevel;
-        set => SetProperty(ref _peakLevel, Math.Clamp(value, 0f, 1f));
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_peakLevel - clamped) > 0.002f || (clamped == 0f && _peakLevel != 0f))
+            {
+                _peakLevel = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public float PeakLeft
+    {
+        get => _peakLeft;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_peakLeft - clamped) > 0.002f || (clamped == 0f && _peakLeft != 0f))
+            {
+                _peakLeft = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public float PeakRight
+    {
+        get => _peakRight;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_peakRight - clamped) > 0.002f || (clamped == 0f && _peakRight != 0f))
+            {
+                _peakRight = clamped;
+                OnPropertyChanged();
+            }
+        }
     }
 
     public RouteStatus Status
@@ -128,6 +268,10 @@ public sealed class SavedOutputSplitRoute
     public float Volume { get; set; } = 1.0f;
     public bool IsMuted { get; set; }
     public int DelayMs { get; set; }
+    public float BassDb { get; set; }
+    public float MidDb { get; set; }
+    public float TrebleDb { get; set; }
+    public float Balance { get; set; }
 }
 
 public sealed class OutputSplitGroup

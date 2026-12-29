@@ -130,7 +130,7 @@
                                         <Border x:Name="SessionMeter"
                                                 Height="5"
                                                 Margin="0,4,0,0"
-                                                Background="#0D1420"
+                                                Background="#0A0A0D"
                                                 CornerRadius="2.5"
                                                 ClipToBounds="True">
                                             <Border HorizontalAlignment="Left"

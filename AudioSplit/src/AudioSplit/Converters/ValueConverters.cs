@@ -97,16 +97,68 @@ public sealed class PeakToWidthConverter : IMultiValueConverter
         => throw new NotSupportedException();
 }
 
+public sealed class PeakToHeightConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values.Length < 2 || values[0] is not float peak || values[1] is not double maxHeight)
+            return 0d;
+
+        double clamped = Math.Clamp(peak, 0f, 1f);
+        return clamped * Math.Max(0d, maxHeight);
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
+public sealed class DbToLabelConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        float db = value switch
+        {
+            float f => f,
+            double d => (float)d,
+            _ => 0f
+        };
+        if (MathF.Abs(db) < 0.05f) return "0 dB";
+        return db > 0 ? $"+{db:0.#} dB" : $"{db:0.#} dB";
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
+public sealed class BalanceToLabelConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        float bal = value switch
+        {
+            float f => f,
+            double d => (float)d,
+            _ => 0f
+        };
+        if (MathF.Abs(bal) < 0.02f) return "C";
+        int pct = (int)Math.Round(MathF.Abs(bal) * 100f);
+        return bal < 0 ? $"L {pct}%" : $"R {pct}%";
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
 public sealed class PeakToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush NormalBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99)));
-    private static readonly SolidColorBrush HotBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)));
-    private static readonly SolidColorBrush ClipBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71)));
+    private static readonly SolidColorBrush NormalBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E)));
+    private static readonly SolidColorBrush HotBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)));
+    private static readonly SolidColorBrush ClipBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)));
 
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {
         float peak = value is float f ? f : 0f;
-        if (peak >= 0.92f) return ClipBrush;
+        if (peak >= 0.90f) return ClipBrush;
         if (peak >= 0.72f) return HotBrush;
         return NormalBrush;
     }
@@ -123,10 +175,10 @@ public sealed class PeakToBrushConverter : IValueConverter
 
 public sealed class RouteStatusToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush ActiveBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99)));
-    private static readonly SolidColorBrush StoppedBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)));
-    private static readonly SolidColorBrush WarningBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)));
-    private static readonly SolidColorBrush ErrorBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71)));
+    private static readonly SolidColorBrush ActiveBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E)));
+    private static readonly SolidColorBrush StoppedBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x6E, 0x68, 0x6C)));
+    private static readonly SolidColorBrush WarningBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)));
+    private static readonly SolidColorBrush ErrorBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)));
 
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
         => value is RouteStatus status
@@ -180,8 +232,8 @@ public sealed class MuteToLabelConverter : IValueConverter
 
 public sealed class SessionStateToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush ActiveBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99)));
-    private static readonly SolidColorBrush InactiveBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)));
+    private static readonly SolidColorBrush ActiveBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E)));
+    private static readonly SolidColorBrush InactiveBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x6E, 0x68, 0x6C)));
 
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
         => value is AudioSessionState.AudioSessionStateActive ? ActiveBrush : InactiveBrush;

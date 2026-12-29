@@ -9,13 +9,14 @@ namespace AudioSplit.Services;
 
 /// <summary>
 /// Real WASAPI multi-output splitter engine supporting BOTH:
-/// 1. System Audio mirroring (WasapiLoopbackCapture on any active output device).
+/// 1. System Audio / VB-Cable Hub mirroring (WasapiLoopbackCapture on any active output device).
 /// 2. Individual App mirroring (Windows 10 20348+ / Windows 11 ProcessLoopbackCapture
 ///    via ActivateAudioInterfaceAsync + VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK).
 ///
-/// Captures once per unique source and fans out to one or more output devices with
-/// independent volume, mute, optional lip-sync delay (0-300 ms), loopback-silence-safe
-/// PI clock-drift compensation, soft limiting, peak metering, loop prevention, and hot-plug cleanup.
+/// Zero-allocation per-branch DSP pipeline:
+///   Source -> ASRC Drift Sync -> 3-Band Biquad EQ -> Stereo Balance ->
+///   Branch × Master Gain/Mute -> Auto-Align + Lip-Sync Delay -> Soft Limiter ->
+///   Lock-Free Stereo L/R Peak Meter -> WASAPI Render.
 /// </summary>
 public sealed class OutputSplitterEngine : IDisposable
 {
@@ -183,9 +184,109 @@ public sealed class OutputSplitterEngine : IDisposable
     }
 
     /// <summary>
-    /// Zero-allocation ISampleProvider stage performing optional circular lip-sync delay
-    /// (manual 0-300 ms + hardware auto-alignment), smooth gain ramping, mute gating,
-    /// soft limiting, and peak metering.
+    /// Immutable biquad coefficient bundle swapped atomically when EQ sliders move.
+    /// RBJ Audio EQ Cookbook direct-form II transposed implementation.
+    /// </summary>
+    private sealed class BiquadCoeffs
+    {
+        public static readonly BiquadCoeffs Identity = new(1, 0, 0, 0, 0);
+
+        public readonly float B0;
+        public readonly float B1;
+        public readonly float B2;
+        public readonly float A1;
+        public readonly float A2;
+
+        private BiquadCoeffs(float b0, float b1, float b2, float a1, float a2)
+        {
+            B0 = b0;
+            B1 = b1;
+            B2 = b2;
+            A1 = a1;
+            A2 = a2;
+        }
+
+        public static BiquadCoeffs LowShelf(double sampleRate, double freqHz, double gainDb, double q = 0.7071)
+        {
+            if (Math.Abs(gainDb) < 0.05) return Identity;
+            double a = Math.Pow(10.0, gainDb / 40.0);
+            double w0 = 2.0 * Math.PI * Math.Clamp(freqHz, 20.0, sampleRate * 0.45) / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / (2.0 * q);
+            double twoSqrtAAlpha = 2.0 * Math.Sqrt(a) * alpha;
+
+            double b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha);
+            double b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0);
+            double b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha);
+            double a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha;
+            double a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0);
+            double a2 = (a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha;
+
+            return new BiquadCoeffs((float)(b0 / a0), (float)(b1 / a0), (float)(b2 / a0), (float)(a1 / a0), (float)(a2 / a0));
+        }
+
+        public static BiquadCoeffs Peaking(double sampleRate, double freqHz, double gainDb, double q = 1.0)
+        {
+            if (Math.Abs(gainDb) < 0.05) return Identity;
+            double a = Math.Pow(10.0, gainDb / 40.0);
+            double w0 = 2.0 * Math.PI * Math.Clamp(freqHz, 20.0, sampleRate * 0.45) / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / (2.0 * q);
+
+            double b0 = 1.0 + alpha * a;
+            double b1 = -2.0 * cosW0;
+            double b2 = 1.0 - alpha * a;
+            double a0 = 1.0 + alpha / a;
+            double a1 = -2.0 * cosW0;
+            double a2 = 1.0 - alpha / a;
+
+            return new BiquadCoeffs((float)(b0 / a0), (float)(b1 / a0), (float)(b2 / a0), (float)(a1 / a0), (float)(a2 / a0));
+        }
+
+        public static BiquadCoeffs HighShelf(double sampleRate, double freqHz, double gainDb, double q = 0.7071)
+        {
+            if (Math.Abs(gainDb) < 0.05) return Identity;
+            double a = Math.Pow(10.0, gainDb / 40.0);
+            double w0 = 2.0 * Math.PI * Math.Clamp(freqHz, 20.0, sampleRate * 0.45) / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / (2.0 * q);
+            double twoSqrtAAlpha = 2.0 * Math.Sqrt(a) * alpha;
+
+            double b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha);
+            double b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0);
+            double b2 = a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha);
+            double a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha;
+            double a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0);
+            double a2 = (a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha;
+
+            return new BiquadCoeffs((float)(b0 / a0), (float)(b1 / a0), (float)(b2 / a0), (float)(a1 / a0), (float)(a2 / a0));
+        }
+    }
+
+    private sealed class EqBundle
+    {
+        public static readonly EqBundle Bypass = new(BiquadCoeffs.Identity, BiquadCoeffs.Identity, BiquadCoeffs.Identity, false);
+        public readonly BiquadCoeffs Low;
+        public readonly BiquadCoeffs Mid;
+        public readonly BiquadCoeffs High;
+        public readonly bool Enabled;
+
+        public EqBundle(BiquadCoeffs low, BiquadCoeffs mid, BiquadCoeffs high, bool enabled)
+        {
+            Low = low;
+            Mid = mid;
+            High = high;
+            Enabled = enabled;
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation ISampleProvider stage performing 3-band biquad EQ, stereo balance,
+    /// circular lip-sync delay (manual 0–300 ms + hardware auto-align), smooth gain ramping
+    /// (branch × master), mute gating, soft limiting, and lock-free stereo L/R peak metering.
     /// </summary>
     private sealed class GainDelayMeterSampleProvider : ISampleProvider
     {
@@ -194,13 +295,29 @@ public sealed class OutputSplitterEngine : IDisposable
         private readonly int _sampleRate;
         private readonly float[] _delayBuffer;
         private readonly int _delayCapacityFrames;
+
+        // Per-channel direct-form II transposed biquad filter state (3 bands)
+        private readonly float[] _lowZ1;
+        private readonly float[] _lowZ2;
+        private readonly float[] _midZ1;
+        private readonly float[] _midZ2;
+        private readonly float[] _highZ1;
+        private readonly float[] _highZ2;
+
+        private EqBundle _eq = EqBundle.Bypass;
         private int _delayWriteFrame;
         private int _targetDelayFrames;
         private int _clearDelayFlag;
-        private float _targetGain = 1.0f;
+
+        private float _branchGain = 1.0f;
+        private int _branchMuted;
+        private float _masterGain = 1.0f;
+        private int _masterMuted;
+        private float _balance;
         private float _currentGain = 1.0f;
-        private int _isMuted;
-        private float _peakLevel;
+
+        private float _peakLeft;
+        private float _peakRight;
 
         public WaveFormat WaveFormat => _source.WaveFormat;
 
@@ -211,40 +328,95 @@ public sealed class OutputSplitterEngine : IDisposable
             _sampleRate = Math.Max(8000, source.WaveFormat.SampleRate);
             _delayCapacityFrames = (int)Math.Ceiling(_sampleRate * 0.45) + 1;
             _delayBuffer = new float[_delayCapacityFrames * _channels];
+
+            _lowZ1 = new float[_channels];
+            _lowZ2 = new float[_channels];
+            _midZ1 = new float[_channels];
+            _midZ2 = new float[_channels];
+            _highZ1 = new float[_channels];
+            _highZ2 = new float[_channels];
         }
 
-        public void SetSettings(float volume, bool muted, int totalDelayMs)
+        public void SetSettings(
+            float volume,
+            bool muted,
+            int totalDelayMs,
+            float bassDb,
+            float midDb,
+            float trebleDb,
+            float balance)
         {
-            Volatile.Write(ref _targetGain, Math.Clamp(volume, 0f, 1.5f));
-            Volatile.Write(ref _isMuted, muted ? 1 : 0);
+            Volatile.Write(ref _branchGain, Math.Clamp(volume, 0f, 1.5f));
+            Volatile.Write(ref _branchMuted, muted ? 1 : 0);
+            Volatile.Write(ref _balance, Math.Clamp(balance, -1f, 1f));
 
             int clampedMs = Math.Clamp(totalDelayMs, 0, 400);
             int frames = (int)Math.Round(clampedMs * _sampleRate / 1000.0);
             Volatile.Write(ref _targetDelayFrames, Math.Clamp(frames, 0, _delayCapacityFrames - 1));
+
+            bool eqActive = MathF.Abs(bassDb) >= 0.05f || MathF.Abs(midDb) >= 0.05f || MathF.Abs(trebleDb) >= 0.05f;
+            if (!eqActive)
+            {
+                Volatile.Write(ref _eq, EqBundle.Bypass);
+            }
+            else
+            {
+                var low = BiquadCoeffs.LowShelf(_sampleRate, 100.0, Math.Clamp(bassDb, -12f, 12f));
+                var mid = BiquadCoeffs.Peaking(_sampleRate, 1000.0, Math.Clamp(midDb, -12f, 12f), 1.0);
+                var high = BiquadCoeffs.HighShelf(_sampleRate, 8000.0, Math.Clamp(trebleDb, -12f, 12f));
+                Volatile.Write(ref _eq, new EqBundle(low, mid, high, true));
+            }
+        }
+
+        public void SetMaster(float masterVolume, bool masterMuted)
+        {
+            Volatile.Write(ref _masterGain, Math.Clamp(masterVolume, 0f, 1.5f));
+            Volatile.Write(ref _masterMuted, masterMuted ? 1 : 0);
         }
 
         public void RequestClearDelay() => Volatile.Write(ref _clearDelayFlag, 1);
 
-        public float ConsumePeakLevel() => Interlocked.Exchange(ref _peakLevel, 0f);
+        public (float Left, float Right) ConsumeStereoPeaks()
+        {
+            float left = Interlocked.Exchange(ref _peakLeft, 0f);
+            float right = Interlocked.Exchange(ref _peakRight, 0f);
+            return (left, right);
+        }
 
         public int Read(float[] buffer, int offset, int count)
         {
             int samplesRead = _source.Read(buffer, offset, count);
             if (samplesRead <= 0)
             {
-                Volatile.Write(ref _peakLevel, 0f);
+                Volatile.Write(ref _peakLeft, 0f);
+                Volatile.Write(ref _peakRight, 0f);
                 return samplesRead;
             }
 
             if (Interlocked.Exchange(ref _clearDelayFlag, 0) != 0)
             {
                 Array.Clear(_delayBuffer);
+                Array.Clear(_lowZ1);
+                Array.Clear(_lowZ2);
+                Array.Clear(_midZ1);
+                Array.Clear(_midZ2);
+                Array.Clear(_highZ1);
+                Array.Clear(_highZ2);
                 _delayWriteFrame = 0;
             }
 
-            bool muted = Volatile.Read(ref _isMuted) != 0;
-            float goalGain = muted ? 0f : Volatile.Read(ref _targetGain);
+            bool muted = Volatile.Read(ref _branchMuted) != 0 || Volatile.Read(ref _masterMuted) != 0;
+            float goalGain = muted
+                ? 0f
+                : Volatile.Read(ref _branchGain) * Volatile.Read(ref _masterGain);
             float gain = _currentGain;
+
+            float balance = Volatile.Read(ref _balance);
+            float leftScale = balance > 0f ? 1f - balance : 1f;
+            float rightScale = balance < 0f ? 1f + balance : 1f;
+
+            EqBundle eq = Volatile.Read(ref _eq);
+            bool applyEq = eq.Enabled;
 
             int totalFrames = samplesRead / _channels;
             int rampSteps = Math.Min(totalFrames, 64);
@@ -257,7 +429,8 @@ public sealed class OutputSplitterEngine : IDisposable
                 readFrame += _delayCapacityFrames;
             bool applyDelay = delayFrames > 0;
 
-            float blockPeak = 0f;
+            float blockPeakL = 0f;
+            float blockPeakR = 0f;
             int sampleIdx = offset;
 
             for (int f = 0; f < totalFrames; f++)
@@ -272,13 +445,41 @@ public sealed class OutputSplitterEngine : IDisposable
                     float raw = buffer[sampleIdx];
                     _delayBuffer[writeBase + ch] = raw;
 
-                    float delayed = applyDelay ? _delayBuffer[readBase + ch] : raw;
-                    float processed = AudioMath.SoftLimit(delayed * gain);
+                    float sample = applyDelay ? _delayBuffer[readBase + ch] : raw;
+
+                    if (applyEq)
+                    {
+                        sample = ProcessBiquad(sample, eq.Low, _lowZ1, _lowZ2, ch);
+                        sample = ProcessBiquad(sample, eq.Mid, _midZ1, _midZ2, ch);
+                        sample = ProcessBiquad(sample, eq.High, _highZ1, _highZ2, ch);
+                    }
+
+                    float pan = _channels >= 2
+                        ? (ch == 0 ? leftScale : ch == 1 ? rightScale : 1f)
+                        : 1f;
+
+                    float processed = AudioMath.SoftLimit(sample * gain * pan);
                     buffer[sampleIdx++] = processed;
 
                     float abs = MathF.Abs(processed);
-                    if (abs > blockPeak)
-                        blockPeak = abs;
+                    if (_channels == 1)
+                    {
+                        if (abs > blockPeakL) blockPeakL = abs;
+                        if (abs > blockPeakR) blockPeakR = abs;
+                    }
+                    else if (ch == 0)
+                    {
+                        if (abs > blockPeakL) blockPeakL = abs;
+                    }
+                    else if (ch == 1)
+                    {
+                        if (abs > blockPeakR) blockPeakR = abs;
+                    }
+                    else
+                    {
+                        if (abs > blockPeakL) blockPeakL = abs;
+                        if (abs > blockPeakR) blockPeakR = abs;
+                    }
                 }
 
                 writeFrame++;
@@ -297,26 +498,41 @@ public sealed class OutputSplitterEngine : IDisposable
                 float processed = AudioMath.SoftLimit(buffer[sampleIdx] * goalGain);
                 buffer[sampleIdx++] = processed;
                 float abs = MathF.Abs(processed);
-                if (abs > blockPeak)
-                    blockPeak = abs;
+                if (abs > blockPeakL) blockPeakL = abs;
+                if (abs > blockPeakR) blockPeakR = abs;
             }
 
             _currentGain = goalGain;
 
-            float prevPeak = Volatile.Read(ref _peakLevel);
-            if (blockPeak > prevPeak)
-                Volatile.Write(ref _peakLevel, Math.Min(1f, blockPeak));
+            if (blockPeakL > Volatile.Read(ref _peakLeft))
+                Volatile.Write(ref _peakLeft, Math.Min(1f, blockPeakL));
+            if (blockPeakR > Volatile.Read(ref _peakRight))
+                Volatile.Write(ref _peakRight, Math.Min(1f, blockPeakR));
 
             return samplesRead;
         }
+
+        private static float ProcessBiquad(float input, BiquadCoeffs c, float[] z1, float[] z2, int ch)
+        {
+            float output = c.B0 * input + z1[ch];
+            z1[ch] = c.B1 * input - c.A1 * output + z2[ch];
+            z2[ch] = c.B2 * input - c.A2 * output;
+            return output;
+        }
     }
+
+    public readonly record struct MeterPollSnapshot(float MasterLeft, float MasterRight);
 
     private readonly AudioDeviceService _deviceService;
     private readonly Dictionary<string, LoopbackCapturePipeline> _pipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SplitOutputBranch> _branchesByRouteId = new(StringComparer.OrdinalIgnoreCase);
+    private SplitOutputBranch[] _branchSnapshot = Array.Empty<SplitOutputBranch>();
     private readonly object _sync = new();
+
     private int _targetLatencyMs = 20;
     private int _autoAlignEnabled = 1;
+    private float _masterVolume = 1.0f;
+    private int _masterMuted;
     private int _statusPollCounter;
     private bool _disposed;
 
@@ -341,6 +557,39 @@ public sealed class OutputSplitterEngine : IDisposable
                 RecalculateAutoAlignLocked();
             }
         }
+    }
+
+    public float MasterVolume
+    {
+        get => Volatile.Read(ref _masterVolume);
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1.5f);
+            Volatile.Write(ref _masterVolume, clamped);
+            PushMasterToSnapshot(clamped, Volatile.Read(ref _masterMuted) != 0);
+        }
+    }
+
+    public bool MasterMuted
+    {
+        get => Volatile.Read(ref _masterMuted) != 0;
+        set
+        {
+            Volatile.Write(ref _masterMuted, value ? 1 : 0);
+            PushMasterToSnapshot(Volatile.Read(ref _masterVolume), value);
+        }
+    }
+
+    private void PushMasterToSnapshot(float volume, bool muted)
+    {
+        SplitOutputBranch[] snap = Volatile.Read(ref _branchSnapshot);
+        for (int i = 0; i < snap.Length; i++)
+            snap[i].Processor.SetMaster(volume, muted);
+    }
+
+    private void RebuildBranchSnapshotLocked()
+    {
+        Volatile.Write(ref _branchSnapshot, _branchesByRouteId.Values.ToArray());
     }
 
     public OutputSplitterEngine(AudioDeviceService deviceService)
@@ -371,7 +620,6 @@ public sealed class OutputSplitterEngine : IDisposable
                     return false;
                 }
 
-                // Prevent A -> B and B -> A circular loopback chains between system devices.
                 bool hasReverseActive = _branchesByRouteId.Values.Any(b =>
                     b.Route.SourceKind == SplitSourceKind.Device &&
                     string.Equals(b.Route.SourceDeviceId, route.TargetDeviceId, StringComparison.OrdinalIgnoreCase) &&
@@ -450,7 +698,6 @@ public sealed class OutputSplitterEngine : IDisposable
                     }
                 }
 
-                // Respect hardware minimum period while running as close to requested ultra-low latency as possible.
                 int effectiveLatency = Math.Max(requestedLatency, (int)Math.Ceiling(minPeriodMs));
                 double targetFillMs = Math.Max(8.0, effectiveLatency * 1.15);
                 double maxTrimMs = Math.Max(targetFillMs * 3.5, 45.0);
@@ -475,7 +722,15 @@ public sealed class OutputSplitterEngine : IDisposable
                     maxOverflowTrimMs: maxTrimMs);
 
                 var processor = new GainDelayMeterSampleProvider(resampler);
-                processor.SetSettings(route.Volume, route.IsMuted, route.DelayMs);
+                processor.SetMaster(Volatile.Read(ref _masterVolume), Volatile.Read(ref _masterMuted) != 0);
+                processor.SetSettings(
+                    route.Volume,
+                    route.IsMuted,
+                    route.DelayMs,
+                    route.BassDb,
+                    route.MidDb,
+                    route.TrebleDb,
+                    route.Balance);
 
                 wasapiOut = CreateWasapiOut(targetDevice, effectiveLatency);
                 EventHandler<StoppedEventArgs> stoppedHandler = (_, args) =>
@@ -506,7 +761,6 @@ public sealed class OutputSplitterEngine : IDisposable
                     PlaybackStoppedHandler = stoppedHandler
                 };
 
-                // Clear startup buffer right before joining so the new branch locks immediately to the live edge.
                 buffer.ClearBuffer();
 
                 lock (pipeline.BranchLock)
@@ -514,6 +768,7 @@ public sealed class OutputSplitterEngine : IDisposable
                     pipeline.Branches.Add(branch);
                 }
                 _branchesByRouteId[route.RouteId] = branch;
+                RebuildBranchSnapshotLocked();
                 branchRegistered = true;
 
                 RecalculateAutoAlignLocked();
@@ -553,10 +808,13 @@ public sealed class OutputSplitterEngine : IDisposable
                 if (route.Status == RouteStatus.Active)
                     route.Status = RouteStatus.Stopped;
                 route.PeakLevel = 0f;
+                route.PeakLeft = 0f;
+                route.PeakRight = 0f;
                 return;
             }
 
             _branchesByRouteId.Remove(route.RouteId);
+            RebuildBranchSnapshotLocked();
             branchToDispose = branch;
 
             if (_pipelines.TryGetValue(branch.PipelineSourceKey, out LoopbackCapturePipeline? pipeline))
@@ -582,6 +840,8 @@ public sealed class OutputSplitterEngine : IDisposable
         emptyPipelineToDispose?.Dispose();
 
         route.PeakLevel = 0f;
+        route.PeakLeft = 0f;
+        route.PeakRight = 0f;
         if (route.Status == RouteStatus.Active)
         {
             route.Status = RouteStatus.Stopped;
@@ -619,6 +879,7 @@ public sealed class OutputSplitterEngine : IDisposable
         {
             branches = _branchesByRouteId.Values.ToList();
             _branchesByRouteId.Clear();
+            Volatile.Write(ref _branchSnapshot, Array.Empty<SplitOutputBranch>());
 
             pipelines = _pipelines.Values.ToList();
             _pipelines.Clear();
@@ -627,6 +888,8 @@ public sealed class OutputSplitterEngine : IDisposable
         foreach (SplitOutputBranch branch in branches)
         {
             branch.Route.PeakLevel = 0f;
+            branch.Route.PeakLeft = 0f;
+            branch.Route.PeakRight = 0f;
             if (branch.Route.Status == RouteStatus.Active)
             {
                 branch.Route.Status = RouteStatus.Stopped;
@@ -641,28 +904,61 @@ public sealed class OutputSplitterEngine : IDisposable
             branch.Dispose();
     }
 
+    /// <summary>Lock-free atomic DSP parameter push for silky-smooth slider drags.</summary>
     public void UpdateRouteSettings(OutputSplitRoute route)
     {
-        lock (_sync)
+        SplitOutputBranch[] snap = Volatile.Read(ref _branchSnapshot);
+        for (int i = 0; i < snap.Length; i++)
         {
-            if (_branchesByRouteId.TryGetValue(route.RouteId, out SplitOutputBranch? branch))
-                branch.Processor.SetSettings(route.Volume, route.IsMuted, route.DelayMs + branch.AutoAlignDelayMs);
+            SplitOutputBranch branch = snap[i];
+            if (string.Equals(branch.Route.RouteId, route.RouteId, StringComparison.OrdinalIgnoreCase))
+            {
+                branch.Processor.SetSettings(
+                    route.Volume,
+                    route.IsMuted,
+                    route.DelayMs + branch.AutoAlignDelayMs,
+                    route.BassDb,
+                    route.MidDb,
+                    route.TrebleDb,
+                    route.Balance);
+                return;
+            }
         }
     }
 
-    public void PollPeakMeters()
+    /// <summary>
+    /// Lock-free meter read called from the ~30 Hz UI timer.
+    /// Applies smooth peak decay and returns combined Master stereo peaks.
+    /// </summary>
+    public MeterPollSnapshot PollPeakMeters()
     {
-        bool updateStatusText = (++_statusPollCounter % 10) == 0; // ~2x/sec for live sync visibility
+        bool updateStatusText = (++_statusPollCounter % 15) == 0; // ~2x/sec at ~33 ms tick
+        SplitOutputBranch[] snap = Volatile.Read(ref _branchSnapshot);
+        float masterL = 0f;
+        float masterR = 0f;
 
-        lock (_sync)
+        for (int i = 0; i < snap.Length; i++)
         {
-            foreach (SplitOutputBranch branch in _branchesByRouteId.Values)
-            {
-                branch.Route.PeakLevel = branch.Processor.ConsumePeakLevel();
-                if (updateStatusText && branch.Route.Status == RouteStatus.Active)
-                    branch.Route.StatusMessage = FormatLiveStatus(branch);
-            }
+            SplitOutputBranch branch = snap[i];
+            var (rawL, rawR) = branch.Processor.ConsumeStereoPeaks();
+
+            float smoothL = rawL >= branch.Route.PeakLeft ? rawL : branch.Route.PeakLeft * 0.80f;
+            float smoothR = rawR >= branch.Route.PeakRight ? rawR : branch.Route.PeakRight * 0.80f;
+            if (smoothL < 0.004f) smoothL = 0f;
+            if (smoothR < 0.004f) smoothR = 0f;
+
+            branch.Route.PeakLeft = smoothL;
+            branch.Route.PeakRight = smoothR;
+            branch.Route.PeakLevel = MathF.Max(smoothL, smoothR);
+
+            if (smoothL > masterL) masterL = smoothL;
+            if (smoothR > masterR) masterR = smoothR;
+
+            if (updateStatusText && branch.Route.Status == RouteStatus.Active)
+                branch.Route.StatusMessage = FormatLiveStatus(branch);
         }
+
+        return new MeterPollSnapshot(masterL, masterR);
     }
 
     private void RecalculateAutoAlignLocked()
@@ -681,7 +977,9 @@ public sealed class OutputSplitterEngine : IDisposable
                 foreach (SplitOutputBranch b in snapshot)
                 {
                     b.AutoAlignDelayMs = 0;
-                    b.Processor.SetSettings(b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs);
+                    b.Processor.SetSettings(
+                        b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs,
+                        b.Route.BassDb, b.Route.MidDb, b.Route.TrebleDb, b.Route.Balance);
                 }
                 continue;
             }
@@ -692,7 +990,9 @@ public sealed class OutputSplitterEngine : IDisposable
                 double selfLatencyMs = Math.Max(b.EffectiveLatencyMs, b.DevicePeriodMs);
                 int alignMs = (int)Math.Clamp(Math.Round(maxLatencyMs - selfLatencyMs), 0, 100);
                 b.AutoAlignDelayMs = alignMs;
-                b.Processor.SetSettings(b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs + alignMs);
+                b.Processor.SetSettings(
+                    b.Route.Volume, b.Route.IsMuted, b.Route.DelayMs + alignMs,
+                    b.Route.BassDb, b.Route.MidDb, b.Route.TrebleDb, b.Route.Balance);
             }
         }
     }
@@ -702,7 +1002,9 @@ public sealed class OutputSplitterEngine : IDisposable
         int ppm = branch.Resampler.CurrentDriftPpm;
         int trims = branch.Resampler.OverflowTrimCount;
         double fillMs = branch.Resampler.CurrentBufferFillMs;
-        string modeLabel = branch.Route.SourceKind == SplitSourceKind.App ? "App mirror" : "Mirroring";
+        string modeLabel = branch.Route.SourceKind == SplitSourceKind.App
+            ? "App mirror"
+            : (branch.Route.IsVirtualHub ? "Hub split" : "Mirroring");
         string fillPart = fillMs > 0.1 ? $" · Fill {fillMs:0.#} ms" : string.Empty;
         string driftPart = Math.Abs(ppm) < 5 ? "0 ppm" : $"{ppm:+0;-0} ppm";
         string autoPart = branch.AutoAlignDelayMs > 0 ? $" · Auto +{branch.AutoAlignDelayMs} ms" : string.Empty;
@@ -861,6 +1163,7 @@ public sealed class OutputSplitterEngine : IDisposable
                     }
                 }
                 _pipelines.Remove(sourceKey);
+                RebuildBranchSnapshotLocked();
                 pipelineToDispose = pipeline;
             }
         }
@@ -870,6 +1173,8 @@ public sealed class OutputSplitterEngine : IDisposable
         foreach (OutputSplitRoute route in affected)
         {
             route.PeakLevel = 0f;
+            route.PeakLeft = 0f;
+            route.PeakRight = 0f;
             route.Status = RouteStatus.Disconnected;
             route.StatusMessage = route.SourceKind == SplitSourceKind.App
                 ? $"App capture stopped: {ex.Message}"
@@ -897,7 +1202,6 @@ public sealed class OutputSplitterEngine : IDisposable
 
         lock (_sync)
         {
-            // Stop any system-output loopback pipeline whose source endpoint vanished.
             foreach (LoopbackCapturePipeline pipeline in _pipelines.Values.ToList())
             {
                 if (pipeline.SourceKind != SplitSourceKind.Device ||
@@ -918,7 +1222,6 @@ public sealed class OutputSplitterEngine : IDisposable
                 pipelinesToDispose.Add(pipeline);
             }
 
-            // Stop any target branch (for either Device or App sources) whose target endpoint vanished.
             foreach (SplitOutputBranch branch in _branchesByRouteId.Values.ToList())
             {
                 if (!string.Equals(branch.Route.TargetDeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
@@ -943,6 +1246,8 @@ public sealed class OutputSplitterEngine : IDisposable
                     }
                 }
             }
+
+            RebuildBranchSnapshotLocked();
         }
 
         foreach (SplitOutputBranch branch in branchesToDispose)
@@ -954,6 +1259,8 @@ public sealed class OutputSplitterEngine : IDisposable
         foreach (OutputSplitRoute route in affected)
         {
             route.PeakLevel = 0f;
+            route.PeakLeft = 0f;
+            route.PeakRight = 0f;
             route.Status = RouteStatus.Disconnected;
             route.StatusMessage = reason;
             RouteError?.Invoke(route, $"Output split to '{route.TargetDeviceName}' stopped: {reason}");

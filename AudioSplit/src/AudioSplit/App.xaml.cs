@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Threading;
 using System.Windows;
@@ -12,6 +13,9 @@ public partial class App : Application
 {
     private Mutex? _singleInstanceMutex;
     private MainViewModel? _mainViewModel;
+    private TrayIconService? _trayService;
+    private bool _allowClose;
+    private bool _shownTrayTip;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -36,6 +40,7 @@ public partial class App : Application
         try
         {
             var deviceService = new AudioDeviceService();
+            var endpointVolumeService = new EndpointVolumeService(deviceService);
             var routingEngine = new AudioInputRoutingEngine(deviceService);
             var outputSplitterEngine = new OutputSplitterEngine(deviceService);
             var sessionService = new AudioSessionService(deviceService);
@@ -43,6 +48,7 @@ public partial class App : Application
 
             _mainViewModel = new MainViewModel(
                 deviceService,
+                endpointVolumeService,
                 routingEngine,
                 outputSplitterEngine,
                 sessionService,
@@ -54,10 +60,23 @@ public partial class App : Application
                 DataContext = _mainViewModel
             };
 
+            window.Closing += OnMainWindowClosing;
+            window.StateChanged += OnMainWindowStateChanged;
+
+            _trayService = new TrayIconService();
+            _trayService.ShowRequested += () => Dispatcher.BeginInvoke(RestoreMainWindow);
+            _trayService.ToggleMasterMuteRequested += () => _mainViewModel?.ToggleMasterMute();
+            _trayService.StopAllSplitsRequested += () => _mainViewModel?.StopAllSplitRoutesFromTray();
+            _trayService.SetDefaultOutputRequested += id => _mainViewModel?.SetDefaultOutputById(id);
+            _trayService.ExitRequested += () => Dispatcher.BeginInvoke(ForceExit);
+
+            _mainViewModel.TrayStateChanged += SyncTrayState;
+
             MainWindow = window;
             window.Show();
 
             _mainViewModel.Initialize();
+            SyncTrayState();
         }
         catch (Exception ex)
         {
@@ -71,10 +90,64 @@ public partial class App : Application
         }
     }
 
+    private void SyncTrayState()
+    {
+        if (_trayService is null || _mainViewModel is null) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_trayService is null || _mainViewModel is null) return;
+            _trayService.UpdateState(
+                _mainViewModel.MasterMuted,
+                _mainViewModel.ActiveSplitCount,
+                _mainViewModel.OutputDevices);
+        });
+    }
+
+    private void OnMainWindowClosing(object? sender, CancelEventArgs e)
+    {
+        if (_allowClose || _mainViewModel is null || !_mainViewModel.MinimizeToTray)
+            return;
+
+        e.Cancel = true;
+        MainWindow?.Hide();
+        if (!_shownTrayTip)
+        {
+            _shownTrayTip = true;
+            _trayService?.ShowBalloon("AudioSplit", "Still running in the system tray. Right-click the icon for quick mute, device switching, or Exit.");
+        }
+    }
+
+    private void OnMainWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (MainWindow is { WindowState: WindowState.Minimized } &&
+            _mainViewModel is { MinimizeToTray: true })
+        {
+            MainWindow.Hide();
+        }
+    }
+
+    private void RestoreMainWindow()
+    {
+        if (MainWindow is null) return;
+        MainWindow.Show();
+        if (MainWindow.WindowState == WindowState.Minimized)
+            MainWindow.WindowState = WindowState.Normal;
+        MainWindow.Activate();
+    }
+
+    private void ForceExit()
+    {
+        _allowClose = true;
+        Shutdown();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         try
         {
+            if (_mainViewModel is not null)
+                _mainViewModel.TrayStateChanged -= SyncTrayState;
+            _trayService?.Dispose();
             _mainViewModel?.Dispose();
         }
         catch
@@ -97,9 +170,7 @@ public partial class App : Application
     private void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
     {
         if (e.ExceptionObject is Exception ex)
-        {
             LogFatalError(ex);
-        }
     }
 
     private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)

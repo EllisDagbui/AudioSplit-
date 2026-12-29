@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
+using System.Threading;
 using System.Windows.Input;
 using System.Windows.Threading;
 using NAudio.CoreAudioApi;
+using AudioSplit.Interop;
 using AudioSplit.Models;
 using AudioSplit.Services;
 
@@ -18,16 +20,18 @@ public enum ActiveSection
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly AudioDeviceService _deviceService;
+    private readonly EndpointVolumeService _endpointVolumeService;
     private readonly AudioInputRoutingEngine _routingEngine;
     private readonly OutputSplitterEngine _outputSplitterEngine;
     private readonly AudioSessionService _sessionService;
     private readonly RoutePersistenceService _persistenceService;
+    private readonly BackgroundWorkQueue _workQueue = new();
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _meterTimer;
     private readonly DispatcherTimer _sessionRefreshDebounce;
     private readonly DispatcherTimer _deviceRefreshDebounce;
 
-    private ActiveSection _selectedSection = ActiveSection.InputRouting;
+    private ActiveSection _selectedSection = ActiveSection.OutputSplitter;
     private AudioDeviceInfo? _selectedInputDevice;
     private AudioDeviceInfo? _splitSourceDevice;
     private SplitSourceKind _splitSourceMode = SplitSourceKind.Device;
@@ -38,6 +42,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private int _selectedLatencyMs = 20;
     private bool _feedbackGuardEnabled = true;
     private bool _autoAlignOutputs = true;
+    private float _masterVolume = 1.0f;
+    private bool _masterMuted;
+    private float _masterPeakLeft;
+    private float _masterPeakRight;
+    private bool _isSplitterMixerView;
+    private bool _minimizeToTray = true;
+    private string? _virtualHubDeviceId;
+    private string? _previousDefaultOutputDeviceId;
+    private AudioDeviceInfo? _detectedVirtualHubDevice;
+    private bool _isBusy;
+    private string? _busyText;
+    private int _deviceMeterPollInFlight;
+    private int _deviceRefreshQueued;
+    private int _sessionRefreshQueued;
     private bool _isDisposed;
 
     public ObservableCollection<AudioDeviceInfo> InputDevices { get; } = new();
@@ -53,6 +71,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<string> DeviceActivityLog { get; } = new();
 
     public IReadOnlyList<int> LatencyOptions { get; } = new[] { 5, 10, 15, 20, 30, 40, 60, 80, 120 };
+
+    public event Action? TrayStateChanged;
 
     public bool IsInputRoutingSelected
     {
@@ -101,7 +121,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _selectedInputDevice, value))
             {
                 UpdateFeedbackPairFlags();
-                SaveConfig();
+                ScheduleSave();
             }
         }
     }
@@ -114,7 +134,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _splitSourceDevice, value))
             {
                 UpdateSplitTargetFlags();
-                SaveConfig();
+                ScheduleSave();
                 RelayCommand.RaiseCanExecuteChanged();
             }
         }
@@ -175,6 +195,129 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsAppMirroringSupported => OutputSplitterEngine.IsAppMirroringSupported;
 
+    public float MasterVolume
+    {
+        get => _masterVolume;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1.5f);
+            if (SetProperty(ref _masterVolume, clamped))
+            {
+                _outputSplitterEngine.MasterVolume = clamped;
+                ScheduleSave();
+            }
+        }
+    }
+
+    public bool MasterMuted
+    {
+        get => _masterMuted;
+        set
+        {
+            if (SetProperty(ref _masterMuted, value))
+            {
+                _outputSplitterEngine.MasterMuted = value;
+                ScheduleSave();
+                TrayStateChanged?.Invoke();
+            }
+        }
+    }
+
+    public float MasterPeakLeft
+    {
+        get => _masterPeakLeft;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_masterPeakLeft - clamped) > 0.002f || (clamped == 0f && _masterPeakLeft != 0f))
+            {
+                _masterPeakLeft = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public float MasterPeakRight
+    {
+        get => _masterPeakRight;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_masterPeakRight - clamped) > 0.002f || (clamped == 0f && _masterPeakRight != 0f))
+            {
+                _masterPeakRight = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public bool IsSplitterCardView
+    {
+        get => !_isSplitterMixerView;
+        set
+        {
+            if (value && _isSplitterMixerView)
+            {
+                _isSplitterMixerView = false;
+                OnPropertyChanged(nameof(IsSplitterCardView));
+                OnPropertyChanged(nameof(IsSplitterMixerView));
+                ScheduleSave();
+            }
+        }
+    }
+
+    public bool IsSplitterMixerView
+    {
+        get => _isSplitterMixerView;
+        set
+        {
+            if (value && !_isSplitterMixerView)
+            {
+                _isSplitterMixerView = true;
+                OnPropertyChanged(nameof(IsSplitterCardView));
+                OnPropertyChanged(nameof(IsSplitterMixerView));
+                ScheduleSave();
+            }
+        }
+    }
+
+    public bool MinimizeToTray
+    {
+        get => _minimizeToTray;
+        set
+        {
+            if (SetProperty(ref _minimizeToTray, value))
+                ScheduleSave();
+        }
+    }
+
+    public bool IsVirtualHubDetected => _detectedVirtualHubDevice is not null;
+    public string VirtualHubName => _detectedVirtualHubDevice?.FriendlyName ?? "VB-Audio Virtual Cable not detected";
+    public bool IsVirtualHubActive =>
+        _detectedVirtualHubDevice is not null && _detectedVirtualHubDevice.IsDefaultConsole;
+    public bool CanRestorePreviousDefault =>
+        IsVirtualHubActive &&
+        !string.IsNullOrWhiteSpace(_previousDefaultOutputDeviceId) &&
+        OutputDevices.Any(d =>
+            string.Equals(d.Id, _previousDefaultOutputDeviceId, StringComparison.OrdinalIgnoreCase) &&
+            !d.IsVirtualCable);
+    public string PreviousDefaultOutputName =>
+        OutputDevices.FirstOrDefault(d =>
+            string.Equals(d.Id, _previousDefaultOutputDeviceId, StringComparison.OrdinalIgnoreCase))?.FriendlyName
+        ?? "Previous Speakers";
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        set => SetProperty(ref _isBusy, value);
+    }
+
+    public string? BusyText
+    {
+        get => _busyText;
+        set => SetProperty(ref _busyText, value);
+    }
+
     public int SelectedLatencyMs
     {
         get => _selectedLatencyMs;
@@ -184,7 +327,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 _routingEngine.TargetLatencyMs = value;
                 _outputSplitterEngine.TargetLatencyMs = value;
-                SaveConfig();
+                ScheduleSave();
             }
         }
     }
@@ -197,7 +340,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _feedbackGuardEnabled, value))
             {
                 _routingEngine.FeedbackGuardEnabled = value;
-                SaveConfig();
+                ScheduleSave();
             }
         }
     }
@@ -210,7 +353,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _autoAlignOutputs, value))
             {
                 _outputSplitterEngine.AutoAlignEnabled = value;
-                SaveConfig();
+                ScheduleSave();
             }
         }
     }
@@ -240,8 +383,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ICommand AddAndStartSplitRoutesCommand { get; }
     public ICommand ToggleSplitRouteCommand { get; }
     public ICommand RemoveSplitRouteCommand { get; }
+    public ICommand ToggleSplitEqCommand { get; }
+    public ICommand ResetSplitEqCommand { get; }
     public ICommand ResyncSplitRoutesCommand { get; }
     public ICommand StopAllSplitRoutesCommand { get; }
+    public ICommand ToggleMasterMuteCommand { get; }
+    public ICommand EnableVirtualHubCommand { get; }
+    public ICommand RestorePreviousDefaultCommand { get; }
+    public ICommand SetDefaultDeviceCommand { get; }
     public ICommand SaveSplitGroupCommand { get; }
     public ICommand LoadSplitGroupCommand { get; }
     public ICommand StartSplitGroupCommand { get; }
@@ -256,6 +405,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public MainViewModel(
         AudioDeviceService deviceService,
+        EndpointVolumeService endpointVolumeService,
         AudioInputRoutingEngine routingEngine,
         OutputSplitterEngine outputSplitterEngine,
         AudioSessionService sessionService,
@@ -263,15 +413,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         Dispatcher dispatcher)
     {
         _deviceService = deviceService;
+        _endpointVolumeService = endpointVolumeService;
         _routingEngine = routingEngine;
         _outputSplitterEngine = outputSplitterEngine;
         _sessionService = sessionService;
         _persistenceService = persistenceService;
         _dispatcher = dispatcher;
 
+        // ~30 Hz lock-free meter cadence for crisp, fluid studio meters
         _meterTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(50)
+            Interval = TimeSpan.FromMilliseconds(33)
         };
         _meterTimer.Tick += (_, _) => OnMeterTick();
 
@@ -282,7 +434,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _sessionRefreshDebounce.Tick += (_, _) =>
         {
             _sessionRefreshDebounce.Stop();
-            RefreshSessions();
+            RefreshSessionsAsync();
         };
 
         _deviceRefreshDebounce = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
@@ -292,8 +444,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _deviceRefreshDebounce.Tick += (_, _) =>
         {
             _deviceRefreshDebounce.Stop();
-            RefreshDevices();
-            RefreshSessions();
+            RefreshDevicesAsync(alsoRefreshSessions: true);
         };
 
         AddAndStartSelectedRoutesCommand = new RelayCommand(AddAndStartSelectedRoutes, CanStartSelectedRoutes);
@@ -303,14 +454,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AddAndStartSplitRoutesCommand = new RelayCommand(AddAndStartSplitRoutes, CanStartSplitRoutes);
         ToggleSplitRouteCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) ToggleSplitRoute(s); });
         RemoveSplitRouteCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) RemoveSplitRoute(s); });
+        ToggleSplitEqCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) s.IsEqExpanded = !s.IsEqExpanded; });
+        ResetSplitEqCommand = new RelayCommand(p => { if (p is OutputSplitRoute s) s.ResetEqAndBalance(); });
         ResyncSplitRoutesCommand = new RelayCommand(ResyncSplitRoutes, () => OutputSplitRoutes.Any(s => s.IsActive));
         StopAllSplitRoutesCommand = new RelayCommand(StopAllSplitRoutes, () => OutputSplitRoutes.Any(s => s.IsActive));
+        ToggleMasterMuteCommand = new RelayCommand(() => MasterMuted = !MasterMuted);
+        EnableVirtualHubCommand = new RelayCommand(EnableVirtualHub, () => _detectedVirtualHubDevice is not null);
+        RestorePreviousDefaultCommand = new RelayCommand(RestorePreviousDefault, () => CanRestorePreviousDefault);
+        SetDefaultDeviceCommand = new RelayCommand(p => { if (p is AudioDeviceInfo d) SetDefaultOutputById(d.Id); });
         SaveSplitGroupCommand = new RelayCommand(SaveSplitGroup, CanSaveSplitGroup);
         LoadSplitGroupCommand = new RelayCommand(p => { if (p is OutputSplitGroup g) LoadSplitGroup(g, autoStart: false); });
         StartSplitGroupCommand = new RelayCommand(p => { if (p is OutputSplitGroup g) LoadSplitGroup(g, autoStart: true); });
         DeleteSplitGroupCommand = new RelayCommand(p => { if (p is OutputSplitGroup g) DeleteSplitGroup(g); });
-        RefreshDevicesCommand = new RelayCommand(() => { RefreshDevices(); RefreshSessions(); });
-        RefreshSessionsCommand = new RelayCommand(RefreshSessions);
+        RefreshDevicesCommand = new RelayCommand(() => RefreshDevicesAsync(alsoRefreshSessions: true));
+        RefreshSessionsCommand = new RelayCommand(RefreshSessionsAsync);
         ResetAppRouteCommand = new RelayCommand(p => { if (p is AudioSessionInfo s) ResetAppRoute(s); });
         ResetAllAppRoutesCommand = new RelayCommand(ResetAllAppRoutes);
         DismissErrorCommand = new RelayCommand(() => ErrorBannerMessage = null);
@@ -319,6 +476,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         _deviceService.DevicesChanged += OnDevicesChangedFromCoreAudio;
         _deviceService.ActivityLogged += OnActivityLogged;
+        _endpointVolumeService.EndpointVolumeChanged += OnEndpointVolumeChangedFromCoreAudio;
         _routingEngine.RouteError += OnRouteError;
         _routingEngine.FeedbackAutoMuted += OnFeedbackAutoMuted;
         _outputSplitterEngine.RouteError += OnSplitRouteError;
@@ -331,57 +489,29 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _selectedLatencyMs = LatencyOptions.Contains(config.LatencyMs) ? config.LatencyMs : 20;
         _feedbackGuardEnabled = config.FeedbackGuardEnabled;
         _autoAlignOutputs = config.AutoAlignOutputs;
+        _masterVolume = Math.Clamp(config.MasterVolume, 0f, 1.5f);
+        _masterMuted = config.MasterMuted;
+        _isSplitterMixerView = config.SplitterMixerView;
+        _minimizeToTray = config.MinimizeToTray;
+        _virtualHubDeviceId = config.VirtualHubDeviceId;
+        _previousDefaultOutputDeviceId = config.PreviousDefaultOutputDeviceId;
+
         _routingEngine.TargetLatencyMs = _selectedLatencyMs;
         _outputSplitterEngine.TargetLatencyMs = _selectedLatencyMs;
         _outputSplitterEngine.AutoAlignEnabled = _autoAlignOutputs;
         _routingEngine.FeedbackGuardEnabled = _feedbackGuardEnabled;
+        _outputSplitterEngine.MasterVolume = _masterVolume;
+        _outputSplitterEngine.MasterMuted = _masterMuted;
+
         OnPropertyChanged(nameof(SelectedLatencyMs));
         OnPropertyChanged(nameof(FeedbackGuardEnabled));
         OnPropertyChanged(nameof(AutoAlignOutputs));
+        OnPropertyChanged(nameof(MasterVolume));
+        OnPropertyChanged(nameof(MasterMuted));
+        OnPropertyChanged(nameof(IsSplitterCardView));
+        OnPropertyChanged(nameof(IsSplitterMixerView));
+        OnPropertyChanged(nameof(MinimizeToTray));
 
-        RefreshDevices();
-
-        if (!string.IsNullOrWhiteSpace(config.LastSelectedInputDeviceId))
-        {
-            AudioDeviceInfo? restored = InputDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, config.LastSelectedInputDeviceId, StringComparison.OrdinalIgnoreCase));
-            if (restored is not null)
-                SelectedInputDevice = restored;
-        }
-
-        if (!string.IsNullOrWhiteSpace(config.LastSelectedSplitSourceDeviceId))
-        {
-            AudioDeviceInfo? restoredSource = OutputDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, config.LastSelectedSplitSourceDeviceId, StringComparison.OrdinalIgnoreCase));
-            if (restoredSource is not null)
-                SplitSourceDevice = restoredSource;
-        }
-
-        // Restore previously saved routes in Stopped state so the user intentionally starts live mic monitoring
-        // (avoids sudden acoustic feedback squeals on launch).
-        foreach (SavedInputRoute saved in config.SavedInputRoutes)
-        {
-            AudioDeviceInfo? input = InputDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, saved.InputDeviceId, StringComparison.OrdinalIgnoreCase));
-            AudioDeviceInfo? output = OutputDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, saved.OutputDeviceId, StringComparison.OrdinalIgnoreCase));
-
-            if (input is null || output is null)
-                continue;
-
-            AudioInputRoute route = CreateRouteModel(input, output, saved.Volume, saved.IsMuted);
-            ActiveRoutes.Add(route);
-        }
-
-        // Restore previously saved output split routes in Stopped state.
-        foreach (SavedOutputSplitRoute saved in config.SavedOutputSplitRoutes)
-        {
-            OutputSplitRoute? split = MaterializeSplitRoute(saved);
-            if (split is not null)
-                OutputSplitRoutes.Add(split);
-        }
-
-        // Restore named split groups.
         SavedSplitGroups.Clear();
         foreach (OutputSplitGroup group in config.SavedOutputSplitGroups)
         {
@@ -389,16 +519,52 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 SavedSplitGroups.Add(group);
         }
 
-        RefreshSessions();
-        SyncAppSplitRouteProcessIds();
-        AppendLog($"Audio engine ready · {InputDevices.Count} inputs, {OutputDevices.Count} outputs.");
-
-        if (!_sessionService.IsPerAppRoutingSupported)
+        // Load devices, endpoint volumes, and sessions off the UI thread so startup renders immediately.
+        SetBusy(true, "Scanning Windows audio devices...");
+        _workQueue.Enqueue(() =>
         {
-            InfoBannerMessage = $"Per-app output redirection notice: {_sessionService.RoutingBackendInfo}";
-        }
+            var inputs = _deviceService.GetInputDevices();
+            var outputs = _deviceService.GetOutputDevices();
+            var allIds = inputs.Concat(outputs).Select(d => d.Id).ToList();
+            var volumes = _endpointVolumeService.SyncEndpoints(allIds);
+            var sessions = _sessionService.EnumerateSessions();
 
-        _meterTimer.Start();
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (_isDisposed) return;
+
+                ApplyDeviceSnapshot(inputs, outputs, volumes, config.LastSelectedInputDeviceId, config.LastSelectedSplitSourceDeviceId);
+                ApplySessionSnapshot(sessions);
+
+                foreach (SavedInputRoute saved in config.SavedInputRoutes)
+                {
+                    AudioDeviceInfo? input = InputDevices.FirstOrDefault(d =>
+                        string.Equals(d.Id, saved.InputDeviceId, StringComparison.OrdinalIgnoreCase));
+                    AudioDeviceInfo? output = OutputDevices.FirstOrDefault(d =>
+                        string.Equals(d.Id, saved.OutputDeviceId, StringComparison.OrdinalIgnoreCase));
+                    if (input is null || output is null) continue;
+                    ActiveRoutes.Add(CreateRouteModel(input, output, saved.Volume, saved.IsMuted));
+                }
+
+                foreach (SavedOutputSplitRoute saved in config.SavedOutputSplitRoutes)
+                {
+                    OutputSplitRoute? split = MaterializeSplitRoute(saved);
+                    if (split is not null)
+                        OutputSplitRoutes.Add(split);
+                }
+
+                SyncAppSplitRouteProcessIds();
+                SetBusy(false, null);
+                AppendLog($"Audio engine ready · {InputDevices.Count} inputs, {OutputDevices.Count} outputs.");
+
+                if (!_sessionService.IsPerAppRoutingSupported)
+                    InfoBannerMessage = $"Per-app output redirection notice: {_sessionService.RoutingBackendInfo}";
+
+                NotifyVirtualHubPropertiesChanged();
+                TrayStateChanged?.Invoke();
+                _meterTimer.Start();
+            });
+        });
     }
 
     public void ReportError(string message)
@@ -406,66 +572,248 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _dispatcher.BeginInvoke(() => ErrorBannerMessage = message);
     }
 
-    private void RefreshDevices()
+    public void ToggleMasterMute()
     {
-        IReadOnlyList<AudioDeviceInfo> inputs = _deviceService.GetInputDevices();
-        IReadOnlyList<AudioDeviceInfo> outputs = _deviceService.GetOutputDevices();
+        _dispatcher.BeginInvoke(() => MasterMuted = !MasterMuted);
+    }
 
-        string? prevInputId = SelectedInputDevice?.Id;
-        string? prevSplitSourceId = SplitSourceDevice?.Id;
-        var prevCheckedOutputIds = OutputTargetsForNewRoute
-            .Where(x => x.IsSelected)
-            .Select(x => x.Device.Id)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var prevCheckedSplitTargetIds = SplitTargetsForNewRoute
-            .Where(x => x.IsSelected)
-            .Select(x => x.Device.Id)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    public void StopAllSplitRoutesFromTray()
+    {
+        _dispatcher.BeginInvoke(StopAllSplitRoutes);
+    }
 
-        InputDevices.Clear();
-        foreach (AudioDeviceInfo dev in inputs)
-            InputDevices.Add(dev);
+    public void SetDefaultOutputById(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
 
-        OutputDevices.Clear();
-        foreach (AudioDeviceInfo dev in outputs)
-            OutputDevices.Add(dev);
-
-        OutputTargetsForNewRoute.Clear();
-        SplitTargetsForNewRoute.Clear();
-        foreach (AudioDeviceInfo dev in outputs)
+        ErrorBannerMessage = null;
+        _workQueue.Enqueue(() =>
         {
-            OutputTargetsForNewRoute.Add(new DeviceSelectionItem
-            {
-                Device = dev,
-                IsSelected = prevCheckedOutputIds.Contains(dev.Id)
-            });
+            string? currentDefault = _deviceService.GetDefaultDeviceId(DataFlow.Render, Role.Console);
+            bool ok = PolicyConfigClient.TrySetDefaultEndpoint(deviceId, out string? error, includeCommunications: true);
 
-            SplitTargetsForNewRoute.Add(new SplitTargetSelectionItem
+            _dispatcher.BeginInvoke(() =>
             {
-                Device = dev,
-                IsSelected = prevCheckedSplitTargetIds.Contains(dev.Id)
+                if (!ok)
+                {
+                    ErrorBannerMessage = error ?? "Failed to change Windows default output.";
+                    return;
+                }
+
+                AudioDeviceInfo? target = OutputDevices.FirstOrDefault(d =>
+                    string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase));
+
+                if (target is not null && target.IsVirtualCable &&
+                    !string.IsNullOrWhiteSpace(currentDefault) &&
+                    !string.Equals(currentDefault, deviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _previousDefaultOutputDeviceId = currentDefault;
+                    _virtualHubDeviceId = deviceId;
+                    ScheduleSave();
+                }
+
+                string name = target?.FriendlyName ?? deviceId;
+                InfoBannerMessage = $"Windows default output set to '{name}'.";
+                AppendLog($"Default output switched to '{name}'.");
+                RefreshDevicesAsync(alsoRefreshSessions: false);
             });
+        });
+    }
+
+    private void EnableVirtualHub()
+    {
+        AudioDeviceInfo? hub = _detectedVirtualHubDevice;
+        if (hub is null) return;
+
+        ErrorBannerMessage = null;
+        SetBusy(true, $"Activating {hub.FriendlyName} as Hub...");
+        _workQueue.Enqueue(() =>
+        {
+            string? prevDefault = _deviceService.GetDefaultDeviceId(DataFlow.Render, Role.Console);
+            bool ok = PolicyConfigClient.TrySetDefaultEndpoint(hub.Id, out string? error, includeCommunications: true);
+
+            _dispatcher.BeginInvoke(() =>
+            {
+                SetBusy(false, null);
+                if (!ok)
+                {
+                    ErrorBannerMessage = error ?? "Could not switch Windows default output to VB-Cable.";
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(prevDefault) &&
+                    !string.Equals(prevDefault, hub.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    _previousDefaultOutputDeviceId = prevDefault;
+                }
+
+                _virtualHubDeviceId = hub.Id;
+                IsSplitDeviceMode = true;
+                SplitSourceDevice = hub;
+
+                foreach (OutputSplitRoute route in OutputSplitRoutes)
+                {
+                    if (route.SourceKind == SplitSourceKind.Device)
+                        route.IsVirtualHub = string.Equals(route.SourceDeviceId, hub.Id, StringComparison.OrdinalIgnoreCase);
+                }
+
+                // Automatically uncheck the hub as a target and suggest checking previous real speakers.
+                if (!string.IsNullOrWhiteSpace(_previousDefaultOutputDeviceId))
+                {
+                    SplitTargetSelectionItem? prevTarget = SplitTargetsForNewRoute.FirstOrDefault(t =>
+                        string.Equals(t.Device.Id, _previousDefaultOutputDeviceId, StringComparison.OrdinalIgnoreCase));
+                    if (prevTarget is not null && !prevTarget.IsSourceDevice)
+                        prevTarget.IsSelected = true;
+                }
+
+                ScheduleSave();
+                NotifyVirtualHubPropertiesChanged();
+                InfoBannerMessage = $"Virtual Hub active! Windows now plays into '{hub.FriendlyName}'. Pick your real speakers/headphones below and click Mirror & Start.";
+                AppendLog($"Virtual Hub activated on '{hub.FriendlyName}'.");
+                RefreshDevicesAsync(alsoRefreshSessions: false);
+            });
+        });
+    }
+
+    private void RestorePreviousDefault()
+    {
+        if (string.IsNullOrWhiteSpace(_previousDefaultOutputDeviceId))
+            return;
+
+        string restoreId = _previousDefaultOutputDeviceId;
+        SetDefaultOutputById(restoreId);
+    }
+
+    private void RefreshDevicesAsync(bool alsoRefreshSessions)
+    {
+        if (_isDisposed) return;
+        if (Interlocked.Exchange(ref _deviceRefreshQueued, 1) != 0)
+            return;
+
+        _workQueue.Enqueue(() =>
+        {
+            try
+            {
+                var inputs = _deviceService.GetInputDevices();
+                var outputs = _deviceService.GetOutputDevices();
+                var allIds = inputs.Concat(outputs).Select(d => d.Id).ToList();
+                var volumes = _endpointVolumeService.SyncEndpoints(allIds);
+                IReadOnlyList<AudioSessionInfo>? sessions = alsoRefreshSessions
+                    ? _sessionService.EnumerateSessions()
+                    : null;
+
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (_isDisposed) return;
+                    ApplyDeviceSnapshot(inputs, outputs, volumes, SelectedInputDevice?.Id, SplitSourceDevice?.Id);
+                    if (sessions is not null)
+                        ApplySessionSnapshot(sessions);
+                    TrayStateChanged?.Invoke();
+                });
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _deviceRefreshQueued, 0);
+            }
+        });
+    }
+
+    private void RefreshSessionsAsync()
+    {
+        if (_isDisposed) return;
+        if (Interlocked.Exchange(ref _sessionRefreshQueued, 1) != 0)
+            return;
+
+        _workQueue.Enqueue(() =>
+        {
+            try
+            {
+                var sessions = _sessionService.EnumerateSessions();
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (_isDisposed) return;
+                    ApplySessionSnapshot(sessions);
+                });
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _sessionRefreshQueued, 0);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Keyed in-place diffing prevents tearing down WPF visual trees, open ComboBoxes,
+    /// or active slider focus whenever devices change or default endpoints switch.
+    /// </summary>
+    private void ApplyDeviceSnapshot(
+        IReadOnlyList<AudioDeviceInfo> newInputs,
+        IReadOnlyList<AudioDeviceInfo> newOutputs,
+        Dictionary<string, (float Volume, bool Muted)> volumes,
+        string? desiredInputId,
+        string? desiredSplitSourceId)
+    {
+        DiffDeviceCollection(InputDevices, newInputs, volumes);
+        DiffDeviceCollection(OutputDevices, newOutputs, volumes);
+
+        // Diff OutputTargetsForNewRoute
+        var outputTargetMap = OutputTargetsForNewRoute.ToDictionary(x => x.Device.Id, StringComparer.OrdinalIgnoreCase);
+        var validOutputIds = OutputDevices.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (int i = OutputTargetsForNewRoute.Count - 1; i >= 0; i--)
+        {
+            if (!validOutputIds.Contains(OutputTargetsForNewRoute[i].Device.Id))
+                OutputTargetsForNewRoute.RemoveAt(i);
+        }
+        foreach (AudioDeviceInfo dev in OutputDevices)
+        {
+            if (!outputTargetMap.ContainsKey(dev.Id))
+                OutputTargetsForNewRoute.Add(new DeviceSelectionItem { Device = dev });
         }
 
-        // Prevent WPF ComboBox from pushing null/default back into live OS app routes while options rebuild.
+        // Diff SplitTargetsForNewRoute
+        var splitTargetMap = SplitTargetsForNewRoute.ToDictionary(x => x.Device.Id, StringComparer.OrdinalIgnoreCase);
+        for (int i = SplitTargetsForNewRoute.Count - 1; i >= 0; i--)
+        {
+            if (!validOutputIds.Contains(SplitTargetsForNewRoute[i].Device.Id))
+                SplitTargetsForNewRoute.RemoveAt(i);
+        }
+        foreach (AudioDeviceInfo dev in OutputDevices)
+        {
+            if (!splitTargetMap.ContainsKey(dev.Id))
+                SplitTargetsForNewRoute.Add(new SplitTargetSelectionItem { Device = dev });
+        }
+
+        // Diff AppOutputOptions without resetting bound ComboBoxes unnecessarily
         foreach (AudioSessionInfo s in AudioSessions)
             s.OutputDeviceChangedByUser = null;
-
         try
         {
-            AppOutputOptions.Clear();
-            AppOutputOptions.Add(new OutputChoiceOption
+            if (AppOutputOptions.Count == 0 || AppOutputOptions[0].DeviceId is not null)
+                AppOutputOptions.Insert(0, new OutputChoiceOption { DeviceId = null, DisplayName = "System Default" });
+
+            for (int i = AppOutputOptions.Count - 1; i >= 1; i--)
             {
-                DeviceId = null,
-                DisplayName = "System Default"
-            });
-            foreach (AudioDeviceInfo dev in outputs)
+                string? id = AppOutputOptions[i].DeviceId;
+                if (id is null || !validOutputIds.Contains(id))
+                    AppOutputOptions.RemoveAt(i);
+            }
+
+            var existingOptionIds = AppOutputOptions
+                .Where(o => o.DeviceId is not null)
+                .Select(o => o.DeviceId!)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (AudioDeviceInfo dev in OutputDevices)
             {
-                AppOutputOptions.Add(new OutputChoiceOption
+                if (!existingOptionIds.Contains(dev.Id))
+                    AppOutputOptions.Add(new OutputChoiceOption { DeviceId = dev.Id, DisplayName = dev.FriendlyName });
+                else
                 {
-                    DeviceId = dev.Id,
-                    DisplayName = dev.FriendlyName
-                });
+                    var match = AppOutputOptions.FirstOrDefault(o =>
+                        o.DeviceId is not null && string.Equals(o.DeviceId, dev.Id, StringComparison.OrdinalIgnoreCase));
+                    if (match is not null && match.DisplayName != dev.FriendlyName)
+                        match.DisplayName = dev.FriendlyName;
+                }
             }
         }
         finally
@@ -474,31 +822,33 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 s.OutputDeviceChangedByUser = OnAppOutputDeviceChanged;
         }
 
-        if (prevInputId is not null)
+        _selectedInputDevice = !string.IsNullOrWhiteSpace(desiredInputId)
+            ? InputDevices.FirstOrDefault(d => string.Equals(d.Id, desiredInputId, StringComparison.OrdinalIgnoreCase))
+              ?? InputDevices.FirstOrDefault(d => d.IsDefaultConsole)
+              ?? InputDevices.FirstOrDefault()
+            : InputDevices.FirstOrDefault(d => d.IsDefaultConsole) ?? InputDevices.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedInputDevice));
+
+        _splitSourceDevice = !string.IsNullOrWhiteSpace(desiredSplitSourceId)
+            ? OutputDevices.FirstOrDefault(d => string.Equals(d.Id, desiredSplitSourceId, StringComparison.OrdinalIgnoreCase))
+              ?? OutputDevices.FirstOrDefault(d => d.IsDefaultConsole)
+              ?? OutputDevices.FirstOrDefault()
+            : OutputDevices.FirstOrDefault(d => d.IsDefaultConsole) ?? OutputDevices.FirstOrDefault();
+        OnPropertyChanged(nameof(SplitSourceDevice));
+
+        // Prefer primary "CABLE Input" endpoint if present, otherwise any VB-Cable render endpoint.
+        _detectedVirtualHubDevice =
+            OutputDevices.FirstOrDefault(d => d.FriendlyName.Contains("cable input", StringComparison.OrdinalIgnoreCase))
+            ?? OutputDevices.FirstOrDefault(d => d.IsVirtualCable);
+
+        foreach (OutputSplitRoute route in OutputSplitRoutes)
         {
-            SelectedInputDevice = InputDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, prevInputId, StringComparison.OrdinalIgnoreCase))
-                ?? InputDevices.FirstOrDefault();
-        }
-        else
-        {
-            SelectedInputDevice = InputDevices.FirstOrDefault(d => d.IsDefaultConsole)
-                ?? InputDevices.FirstOrDefault();
+            if (route.SourceKind == SplitSourceKind.Device)
+                route.IsVirtualHub = _detectedVirtualHubDevice is not null &&
+                    string.Equals(route.SourceDeviceId, _detectedVirtualHubDevice.Id, StringComparison.OrdinalIgnoreCase);
         }
 
-        if (prevSplitSourceId is not null)
-        {
-            SplitSourceDevice = OutputDevices.FirstOrDefault(d =>
-                string.Equals(d.Id, prevSplitSourceId, StringComparison.OrdinalIgnoreCase))
-                ?? OutputDevices.FirstOrDefault(d => d.IsDefaultConsole)
-                ?? OutputDevices.FirstOrDefault();
-        }
-        else
-        {
-            SplitSourceDevice = OutputDevices.FirstOrDefault(d => d.IsDefaultConsole)
-                ?? OutputDevices.FirstOrDefault();
-        }
-
+        NotifyVirtualHubPropertiesChanged();
         UpdateFeedbackPairFlags();
         UpdateSplitTargetFlags();
         OnPropertyChanged(nameof(ActiveRouteCount));
@@ -506,50 +856,135 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RelayCommand.RaiseCanExecuteChanged();
     }
 
-    private void RefreshSessions()
+    private void DiffDeviceCollection(
+        ObservableCollection<AudioDeviceInfo> target,
+        IReadOnlyList<AudioDeviceInfo> incoming,
+        Dictionary<string, (float Volume, bool Muted)> volumes)
+    {
+        var incomingById = incoming.ToDictionary(d => d.Id, StringComparer.OrdinalIgnoreCase);
+
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!incomingById.ContainsKey(target[i].Id))
+            {
+                target[i].EndpointVolumeChangedByUser = null;
+                target.RemoveAt(i);
+            }
+        }
+
+        var existingById = target.ToDictionary(d => d.Id, StringComparer.OrdinalIgnoreCase);
+        foreach (AudioDeviceInfo src in incoming)
+        {
+            if (existingById.TryGetValue(src.Id, out AudioDeviceInfo? existing))
+            {
+                existing.FriendlyName = src.FriendlyName;
+                existing.IsDefaultConsole = src.IsDefaultConsole;
+                existing.IsDefaultCommunications = src.IsDefaultCommunications;
+                existing.SampleRate = src.SampleRate;
+                existing.Channels = src.Channels;
+                if (volumes.TryGetValue(src.Id, out var v))
+                    existing.SetEndpointStateSilent(v.Volume, v.Muted);
+            }
+            else
+            {
+                if (volumes.TryGetValue(src.Id, out var v))
+                    src.SetEndpointStateSilent(v.Volume, v.Muted);
+                src.EndpointVolumeChangedByUser = OnDeviceEndpointVolumeChangedByUser;
+                target.Add(src);
+            }
+        }
+    }
+
+    private void ApplySessionSnapshot(IReadOnlyList<AudioSessionInfo> sessions)
     {
         uint? prevSelectedPid = SelectedSplitApp?.ProcessId;
-        IReadOnlyList<AudioSessionInfo> sessions = _sessionService.EnumerateSessions();
 
-        AudioSessions.Clear();
-        foreach (AudioSessionInfo session in sessions)
+        var incomingKeys = new HashSet<string>(sessions.Select(SessionKey), StringComparer.OrdinalIgnoreCase);
+        for (int i = AudioSessions.Count - 1; i >= 0; i--)
         {
-            session.OutputDeviceChangedByUser = OnAppOutputDeviceChanged;
-            AudioSessions.Add(session);
-        }
-
-        // Build deduplicated list of mirrorable running apps (excluding system sounds / PID 0).
-        MirrorableApps.Clear();
-        var seenPids = new HashSet<uint>();
-        foreach (AudioSessionInfo session in sessions)
-        {
-            if (session.ProcessId == 0 || session.IsSystemSounds)
-                continue;
-            if (seenPids.Add(session.ProcessId))
-                MirrorableApps.Add(session);
+            if (!incomingKeys.Contains(SessionKey(AudioSessions[i])))
+            {
+                AudioSessions[i].OutputDeviceChangedByUser = null;
+                AudioSessions.RemoveAt(i);
+            }
         }
 
-        if (prevSelectedPid.HasValue)
+        var existingByKey = AudioSessions.ToDictionary(SessionKey, StringComparer.OrdinalIgnoreCase);
+        foreach (AudioSessionInfo s in sessions)
         {
-            SelectedSplitApp = MirrorableApps.FirstOrDefault(a => a.ProcessId == prevSelectedPid.Value)
-                ?? MirrorableApps.FirstOrDefault();
+            string key = SessionKey(s);
+            if (!existingByKey.ContainsKey(key))
+            {
+                s.OutputDeviceChangedByUser = OnAppOutputDeviceChanged;
+                AudioSessions.Add(s);
+            }
         }
-        else
+
+        // Keep deduplicated mirrorable apps list up to date
+        var desiredApps = new Dictionary<uint, AudioSessionInfo>();
+        foreach (AudioSessionInfo s in AudioSessions)
         {
-            SelectedSplitApp = MirrorableApps.FirstOrDefault();
+            if (s.ProcessId == 0 || s.IsSystemSounds) continue;
+            desiredApps.TryAdd(s.ProcessId, s);
         }
+
+        for (int i = MirrorableApps.Count - 1; i >= 0; i--)
+        {
+            if (!desiredApps.ContainsKey(MirrorableApps[i].ProcessId))
+                MirrorableApps.RemoveAt(i);
+        }
+
+        var existingAppPids = MirrorableApps.Select(a => a.ProcessId).ToHashSet();
+        foreach (var (pid, app) in desiredApps)
+        {
+            if (!existingAppPids.Contains(pid))
+                MirrorableApps.Add(app);
+        }
+
+        SelectedSplitApp = prevSelectedPid.HasValue
+            ? MirrorableApps.FirstOrDefault(a => a.ProcessId == prevSelectedPid.Value) ?? MirrorableApps.FirstOrDefault()
+            : MirrorableApps.FirstOrDefault();
 
         SyncAppSplitRouteProcessIds();
         OnPropertyChanged(nameof(PlayingAppCount));
+    }
+
+    private static string SessionKey(AudioSessionInfo s) => $"{s.ProcessId}:{s.DisplayName}";
+
+    private void OnDeviceEndpointVolumeChangedByUser(AudioDeviceInfo device)
+    {
+        string id = device.Id;
+        float vol = device.EndpointVolume;
+        bool muted = device.EndpointMuted;
+        _workQueue.Enqueue(() => _endpointVolumeService.TrySetVolumeAndMute(id, vol, muted));
+    }
+
+    private void OnEndpointVolumeChangedFromCoreAudio(string deviceId, float volume, bool muted)
+    {
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (_isDisposed) return;
+            AudioDeviceInfo? dev = OutputDevices.FirstOrDefault(d => string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase))
+                ?? InputDevices.FirstOrDefault(d => string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase));
+            dev?.SetEndpointStateSilent(volume, muted);
+        });
+    }
+
+    private void NotifyVirtualHubPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(IsVirtualHubDetected));
+        OnPropertyChanged(nameof(VirtualHubName));
+        OnPropertyChanged(nameof(IsVirtualHubActive));
+        OnPropertyChanged(nameof(CanRestorePreviousDefault));
+        OnPropertyChanged(nameof(PreviousDefaultOutputName));
+        RelayCommand.RaiseCanExecuteChanged();
     }
 
     private void UpdateFeedbackPairFlags()
     {
         AudioDeviceInfo? input = SelectedInputDevice;
         foreach (DeviceSelectionItem item in OutputTargetsForNewRoute)
-        {
             item.IsPotentialFeedbackPair = input is not null && AudioMath.IsLikelyFeedbackPair(input, item.Device);
-        }
     }
 
     private bool CanStartSelectedRoutes()
@@ -557,58 +992,57 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void AddAndStartSelectedRoutes()
     {
-        if (SelectedInputDevice is null)
-            return;
-
+        if (SelectedInputDevice is null) return;
         List<DeviceSelectionItem> targets = OutputTargetsForNewRoute.Where(x => x.IsSelected).ToList();
-        if (targets.Count == 0)
-            return;
+        if (targets.Count == 0) return;
 
         ErrorBannerMessage = null;
-        int startedCount = 0;
+        AudioDeviceInfo input = SelectedInputDevice;
+        var toStart = new List<AudioInputRoute>();
 
         foreach (DeviceSelectionItem target in targets)
         {
             AudioInputRoute? existing = ActiveRoutes.FirstOrDefault(r =>
-                string.Equals(r.InputDeviceId, SelectedInputDevice.Id, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(r.InputDeviceId, input.Id, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(r.OutputDeviceId, target.Device.Id, StringComparison.OrdinalIgnoreCase));
 
             if (existing is not null)
             {
                 if (!existing.IsActive)
-                {
-                    if (_routingEngine.StartRoute(existing, out string? restartErr))
-                        startedCount++;
-                    else if (restartErr is not null)
-                        ErrorBannerMessage = restartErr;
-                }
+                    toStart.Add(existing);
                 continue;
             }
 
-            AudioInputRoute route = CreateRouteModel(SelectedInputDevice, target.Device, 1.0f, false);
+            AudioInputRoute route = CreateRouteModel(input, target.Device, 1.0f, false);
             route.IsFeedbackWarning = target.IsPotentialFeedbackPair;
-
+            route.StatusMessage = "Starting...";
             ActiveRoutes.Add(route);
-            if (_routingEngine.StartRoute(route, out string? err))
-            {
-                startedCount++;
-                if (target.IsPotentialFeedbackPair)
-                {
-                    InfoBannerMessage = $"Warning: '{target.Device.FriendlyName}' shares hardware or loopback with '{SelectedInputDevice.FriendlyName}'. Use headphones to avoid feedback.";
-                }
-            }
-            else if (err is not null)
-            {
-                ErrorBannerMessage = err;
-            }
+            toStart.Add(route);
         }
 
-        if (startedCount > 0)
-            AppendLog($"Started {startedCount} route(s) from '{SelectedInputDevice.FriendlyName}'.");
+        ScheduleSave();
+        if (toStart.Count == 0) return;
 
-        SaveConfig();
-        OnPropertyChanged(nameof(ActiveRouteCount));
-        RelayCommand.RaiseCanExecuteChanged();
+        _workQueue.Enqueue(() =>
+        {
+            int started = 0;
+            string? lastErr = null;
+            foreach (AudioInputRoute r in toStart)
+            {
+                if (_routingEngine.StartRoute(r, out string? err))
+                    started++;
+                else if (err is not null)
+                    lastErr = err;
+            }
+
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (lastErr is not null) ErrorBannerMessage = lastErr;
+                if (started > 0) AppendLog($"Started {started} route(s) from '{input.FriendlyName}'.");
+                OnPropertyChanged(nameof(ActiveRouteCount));
+                RelayCommand.RaiseCanExecuteChanged();
+            });
+        });
     }
 
     private AudioInputRoute CreateRouteModel(AudioDeviceInfo input, AudioDeviceInfo output, float volume, bool muted)
@@ -627,7 +1061,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             VolumeOrMuteChanged = r =>
             {
                 _routingEngine.UpdateRouteVolumeAndMute(r);
-                SaveConfig();
+                ScheduleSave();
             }
         };
     }
@@ -637,41 +1071,65 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ErrorBannerMessage = null;
         if (route.IsActive)
         {
-            _routingEngine.StopRoute(route);
-            AppendLog($"Stopped route: {route.InputDeviceName} → {route.OutputDeviceName}");
+            route.StatusMessage = "Stopping...";
+            _workQueue.Enqueue(() =>
+            {
+                _routingEngine.StopRoute(route);
+                _dispatcher.BeginInvoke(() =>
+                {
+                    AppendLog($"Stopped route: {route.InputDeviceName} → {route.OutputDeviceName}");
+                    OnPropertyChanged(nameof(ActiveRouteCount));
+                    RelayCommand.RaiseCanExecuteChanged();
+                });
+            });
         }
         else
         {
-            // Clear previous auto-mute block when the user explicitly restarts a route.
             if (route.Status == RouteStatus.FeedbackBlocked)
                 route.IsMuted = false;
 
-            if (_routingEngine.StartRoute(route, out string? err))
-                AppendLog($"Started route: {route.InputDeviceName} → {route.OutputDeviceName}");
-            else if (err is not null)
-                ErrorBannerMessage = err;
+            route.StatusMessage = "Starting...";
+            _workQueue.Enqueue(() =>
+            {
+                bool ok = _routingEngine.StartRoute(route, out string? err);
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (ok) AppendLog($"Started route: {route.InputDeviceName} → {route.OutputDeviceName}");
+                    else if (err is not null) ErrorBannerMessage = err;
+                    OnPropertyChanged(nameof(ActiveRouteCount));
+                    RelayCommand.RaiseCanExecuteChanged();
+                });
+            });
         }
-
-        OnPropertyChanged(nameof(ActiveRouteCount));
-        RelayCommand.RaiseCanExecuteChanged();
     }
 
     private void RemoveRoute(AudioInputRoute route)
     {
-        _routingEngine.StopRoute(route);
         ActiveRoutes.Remove(route);
-        AppendLog($"Removed route: {route.InputDeviceName} → {route.OutputDeviceName}");
-        SaveConfig();
+        ScheduleSave();
         OnPropertyChanged(nameof(ActiveRouteCount));
         RelayCommand.RaiseCanExecuteChanged();
+
+        _workQueue.Enqueue(() =>
+        {
+            _routingEngine.StopRoute(route);
+            _dispatcher.BeginInvoke(() =>
+                AppendLog($"Removed route: {route.InputDeviceName} → {route.OutputDeviceName}"));
+        });
     }
 
     private void StopAllRoutes()
     {
-        _routingEngine.StopAll();
-        AppendLog("Stopped all active input routes.");
-        OnPropertyChanged(nameof(ActiveRouteCount));
-        RelayCommand.RaiseCanExecuteChanged();
+        _workQueue.Enqueue(() =>
+        {
+            _routingEngine.StopAll();
+            _dispatcher.BeginInvoke(() =>
+            {
+                AppendLog("Stopped all active input routes.");
+                OnPropertyChanged(nameof(ActiveRouteCount));
+                RelayCommand.RaiseCanExecuteChanged();
+            });
+        });
     }
 
     private void UpdateSplitTargetFlags()
@@ -700,123 +1158,111 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         List<SplitTargetSelectionItem> targets = SplitTargetsForNewRoute
             .Where(x => x.IsSelected && !x.IsSourceDevice)
             .ToList();
-        if (targets.Count == 0)
-            return;
+        if (targets.Count == 0) return;
 
         ErrorBannerMessage = null;
-        int startedCount = 0;
+        var toStart = new List<OutputSplitRoute>();
+        string sourceLabel;
 
         if (_splitSourceMode == SplitSourceKind.Device)
         {
-            if (SplitSourceDevice is null)
-                return;
+            if (SplitSourceDevice is null) return;
+            AudioDeviceInfo src = SplitSourceDevice;
+            sourceLabel = src.FriendlyName;
+            bool isHub = _detectedVirtualHubDevice is not null &&
+                string.Equals(src.Id, _detectedVirtualHubDevice.Id, StringComparison.OrdinalIgnoreCase);
 
             foreach (SplitTargetSelectionItem target in targets)
             {
                 OutputSplitRoute? existing = OutputSplitRoutes.FirstOrDefault(r =>
                     r.SourceKind == SplitSourceKind.Device &&
-                    string.Equals(r.SourceDeviceId, SplitSourceDevice.Id, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(r.SourceDeviceId, src.Id, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(r.TargetDeviceId, target.Device.Id, StringComparison.OrdinalIgnoreCase));
 
                 if (existing is not null)
                 {
+                    existing.IsVirtualHub = isHub;
                     if (!existing.IsActive)
-                    {
-                        if (_outputSplitterEngine.StartRoute(existing, out string? restartErr))
-                            startedCount++;
-                        else if (restartErr is not null)
-                            ErrorBannerMessage = restartErr;
-                    }
+                        toStart.Add(existing);
                     continue;
                 }
 
                 OutputSplitRoute split = CreateSplitRouteModel(
-                    SplitSourceKind.Device,
-                    SplitSourceDevice.Id,
-                    SplitSourceDevice.FriendlyName,
-                    processId: 0,
-                    processName: string.Empty,
-                    executablePath: null,
-                    target.Device,
-                    volume: 1.0f,
-                    muted: false,
-                    delayMs: 0);
+                    SplitSourceKind.Device, src.Id, src.FriendlyName, 0, string.Empty, null,
+                    target.Device, 1.0f, false, 0, 0f, 0f, 0f, 0f, isHub);
+                split.StatusMessage = "Starting...";
                 OutputSplitRoutes.Add(split);
-
-                if (_outputSplitterEngine.StartRoute(split, out string? err))
-                    startedCount++;
-                else if (err is not null)
-                    ErrorBannerMessage = err;
+                toStart.Add(split);
             }
-
-            if (startedCount > 0)
-                AppendLog($"Started mirroring '{SplitSourceDevice.FriendlyName}' to {startedCount} extra output(s).");
         }
         else
         {
-            if (SelectedSplitApp is null)
-                return;
-
+            if (SelectedSplitApp is null) return;
             if (!IsAppMirroringSupported)
             {
                 ErrorBannerMessage = "Mirroring an individual app requires Windows 10 Build 20348+ or Windows 11.";
                 return;
             }
 
+            AudioSessionInfo app = SelectedSplitApp;
+            sourceLabel = app.DisplayName;
+
             foreach (SplitTargetSelectionItem target in targets)
             {
                 OutputSplitRoute? existing = OutputSplitRoutes.FirstOrDefault(r =>
                     r.SourceKind == SplitSourceKind.App &&
-                    MatchesAppIdentity(r, SelectedSplitApp) &&
+                    MatchesAppIdentity(r, app) &&
                     string.Equals(r.TargetDeviceId, target.Device.Id, StringComparison.OrdinalIgnoreCase));
 
                 if (existing is not null)
                 {
-                    existing.SourceProcessId = SelectedSplitApp.ProcessId;
+                    existing.SourceProcessId = app.ProcessId;
                     if (!existing.IsActive)
-                    {
-                        if (_outputSplitterEngine.StartRoute(existing, out string? restartErr))
-                            startedCount++;
-                        else if (restartErr is not null)
-                            ErrorBannerMessage = restartErr;
-                    }
+                        toStart.Add(existing);
                     continue;
                 }
 
                 OutputSplitRoute split = CreateSplitRouteModel(
-                    SplitSourceKind.App,
-                    SelectedSplitApp.CurrentOutputDeviceId,
-                    SelectedSplitApp.DisplayName,
-                    SelectedSplitApp.ProcessId,
-                    SelectedSplitApp.ProcessName,
-                    SelectedSplitApp.ExecutablePath,
-                    target.Device,
-                    volume: 1.0f,
-                    muted: false,
-                    delayMs: 0);
+                    SplitSourceKind.App, app.CurrentOutputDeviceId, app.DisplayName,
+                    app.ProcessId, app.ProcessName, app.ExecutablePath,
+                    target.Device, 1.0f, false, 0, 0f, 0f, 0f, 0f, false);
+                split.StatusMessage = "Starting...";
                 OutputSplitRoutes.Add(split);
-
-                if (_outputSplitterEngine.StartRoute(split, out string? err))
-                    startedCount++;
-                else if (err is not null)
-                    ErrorBannerMessage = err;
+                toStart.Add(split);
             }
-
-            if (startedCount > 0)
-                AppendLog($"Started mirroring app '{SelectedSplitApp.DisplayName}' to {startedCount} extra output(s).");
         }
 
-        SaveConfig();
-        OnPropertyChanged(nameof(ActiveSplitCount));
-        RelayCommand.RaiseCanExecuteChanged();
+        ScheduleSave();
+        if (toStart.Count == 0) return;
+
+        _workQueue.Enqueue(() =>
+        {
+            int started = 0;
+            string? lastErr = null;
+            foreach (OutputSplitRoute r in toStart)
+            {
+                if (_outputSplitterEngine.StartRoute(r, out string? err))
+                    started++;
+                else if (err is not null)
+                    lastErr = err;
+            }
+
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (lastErr is not null) ErrorBannerMessage = lastErr;
+                if (started > 0) AppendLog($"Started mirroring '{sourceLabel}' to {started} output(s).");
+                OnPropertyChanged(nameof(ActiveSplitCount));
+                RelayCommand.RaiseCanExecuteChanged();
+                TrayStateChanged?.Invoke();
+            });
+        });
     }
 
     private OutputSplitRoute? MaterializeSplitRoute(SavedOutputSplitRoute saved)
     {
         AudioDeviceInfo? target = OutputDevices.FirstOrDefault(d =>
             string.Equals(d.Id, saved.TargetDeviceId, StringComparison.OrdinalIgnoreCase));
-        if (target is null)
-            return null;
+        if (target is null) return null;
 
         if (saved.SourceKind == SplitSourceKind.Device)
         {
@@ -825,17 +1271,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (source is null || string.Equals(source.Id, target.Id, StringComparison.OrdinalIgnoreCase))
                 return null;
 
+            bool isHub = _detectedVirtualHubDevice is not null &&
+                string.Equals(source.Id, _detectedVirtualHubDevice.Id, StringComparison.OrdinalIgnoreCase);
+
             return CreateSplitRouteModel(
-                SplitSourceKind.Device,
-                source.Id,
-                source.FriendlyName,
-                processId: 0,
-                processName: string.Empty,
-                executablePath: null,
-                target,
-                saved.Volume,
-                saved.IsMuted,
-                saved.DelayMs);
+                SplitSourceKind.Device, source.Id, source.FriendlyName, 0, string.Empty, null,
+                target, saved.Volume, saved.IsMuted, saved.DelayMs,
+                saved.BassDb, saved.MidDb, saved.TrebleDb, saved.Balance, isHub);
         }
 
         AudioSessionInfo? liveApp = FindLiveSessionForSavedApp(saved.SourceExecutablePath, saved.SourceProcessName);
@@ -843,13 +1285,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SplitSourceKind.App,
             liveApp?.CurrentOutputDeviceId ?? saved.SourceDeviceId,
             string.IsNullOrWhiteSpace(saved.SourceDisplayName) ? (liveApp?.DisplayName ?? saved.SourceProcessName) : saved.SourceDisplayName,
-            liveApp?.ProcessId ?? 0,
-            saved.SourceProcessName,
-            saved.SourceExecutablePath,
-            target,
-            saved.Volume,
-            saved.IsMuted,
-            saved.DelayMs);
+            liveApp?.ProcessId ?? 0, saved.SourceProcessName, saved.SourceExecutablePath,
+            target, saved.Volume, saved.IsMuted, saved.DelayMs,
+            saved.BassDb, saved.MidDb, saved.TrebleDb, saved.Balance, false);
 
         if (liveApp is null)
             route.StatusMessage = "App not running — open it and click Start";
@@ -867,7 +1305,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AudioDeviceInfo target,
         float volume,
         bool muted,
-        int delayMs)
+        int delayMs,
+        float bassDb,
+        float midDb,
+        float trebleDb,
+        float balance,
+        bool isVirtualHub)
     {
         return new OutputSplitRoute
         {
@@ -882,12 +1325,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             Volume = volume,
             IsMuted = muted,
             DelayMs = delayMs,
+            BassDb = bassDb,
+            MidDb = midDb,
+            TrebleDb = trebleDb,
+            Balance = balance,
+            IsVirtualHub = isVirtualHub,
             Status = RouteStatus.Stopped,
             StatusMessage = "Ready",
             SettingsChanged = r =>
             {
                 _outputSplitterEngine.UpdateRouteSettings(r);
-                SaveConfig();
+                ScheduleSave();
             }
         };
     }
@@ -924,8 +1372,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AudioSessionInfo? byPath = MirrorableApps.FirstOrDefault(s =>
                 !string.IsNullOrWhiteSpace(s.ExecutablePath) &&
                 string.Equals(s.ExecutablePath, exePath, StringComparison.OrdinalIgnoreCase));
-            if (byPath is not null)
-                return byPath;
+            if (byPath is not null) return byPath;
         }
 
         if (!string.IsNullOrWhiteSpace(processName))
@@ -954,8 +1401,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ErrorBannerMessage = null;
         if (split.IsActive)
         {
-            _outputSplitterEngine.StopRoute(split);
-            AppendLog($"Stopped output split: {split.SourceDeviceName} → {split.TargetDeviceName}");
+            split.StatusMessage = "Stopping...";
+            _workQueue.Enqueue(() =>
+            {
+                _outputSplitterEngine.StopRoute(split);
+                _dispatcher.BeginInvoke(() =>
+                {
+                    AppendLog($"Stopped output split: {split.SourceDeviceName} → {split.TargetDeviceName}");
+                    OnPropertyChanged(nameof(ActiveSplitCount));
+                    RelayCommand.RaiseCanExecuteChanged();
+                    TrayStateChanged?.Invoke();
+                });
+            });
         }
         else
         {
@@ -966,39 +1423,68 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     split.SourceProcessId = live.ProcessId;
             }
 
-            if (_outputSplitterEngine.StartRoute(split, out string? err))
-                AppendLog($"Started output split: {split.SourceDeviceName} → {split.TargetDeviceName}");
-            else if (err is not null)
-                ErrorBannerMessage = err;
+            split.StatusMessage = "Starting...";
+            _workQueue.Enqueue(() =>
+            {
+                bool ok = _outputSplitterEngine.StartRoute(split, out string? err);
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (ok) AppendLog($"Started output split: {split.SourceDeviceName} → {split.TargetDeviceName}");
+                    else if (err is not null) ErrorBannerMessage = err;
+                    OnPropertyChanged(nameof(ActiveSplitCount));
+                    RelayCommand.RaiseCanExecuteChanged();
+                    TrayStateChanged?.Invoke();
+                });
+            });
         }
-
-        OnPropertyChanged(nameof(ActiveSplitCount));
-        RelayCommand.RaiseCanExecuteChanged();
     }
 
     private void RemoveSplitRoute(OutputSplitRoute split)
     {
-        _outputSplitterEngine.StopRoute(split);
         OutputSplitRoutes.Remove(split);
-        AppendLog($"Removed output split: {split.SourceDeviceName} → {split.TargetDeviceName}");
-        SaveConfig();
+        ScheduleSave();
         OnPropertyChanged(nameof(ActiveSplitCount));
         RelayCommand.RaiseCanExecuteChanged();
+
+        _workQueue.Enqueue(() =>
+        {
+            _outputSplitterEngine.StopRoute(split);
+            _dispatcher.BeginInvoke(() =>
+            {
+                AppendLog($"Removed output split: {split.SourceDeviceName} → {split.TargetDeviceName}");
+                TrayStateChanged?.Invoke();
+            });
+        });
     }
 
     private void ResyncSplitRoutes()
     {
-        _outputSplitterEngine.ResyncAll();
-        InfoBannerMessage = "Re-synced all active outputs onto the live frame edge.";
-        AppendLog("Re-synced all active output split buffers.");
+        _workQueue.Enqueue(() =>
+        {
+            _outputSplitterEngine.ResyncAll();
+            _dispatcher.BeginInvoke(() =>
+            {
+                InfoBannerMessage = "Re-synced all active outputs onto the live frame edge.";
+                AppendLog("Re-synced all active output split buffers.");
+            });
+        });
     }
 
     private void StopAllSplitRoutes()
     {
-        _outputSplitterEngine.StopAll();
-        AppendLog("Stopped all active output splits.");
-        OnPropertyChanged(nameof(ActiveSplitCount));
-        RelayCommand.RaiseCanExecuteChanged();
+        _workQueue.Enqueue(() =>
+        {
+            _outputSplitterEngine.StopAll();
+            _dispatcher.BeginInvoke(() =>
+            {
+                MasterPeakLeft = 0f;
+                MasterPeakRight = 0f;
+                AppendLog("Stopped all active output splits.");
+                OnPropertyChanged(nameof(ActiveSplitCount));
+                RelayCommand.RaiseCanExecuteChanged();
+                TrayStateChanged?.Invoke();
+            });
+        });
     }
 
     private bool CanSaveSplitGroup()
@@ -1017,62 +1503,70 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (existing is not null)
             SavedSplitGroups.Remove(existing);
 
-        SavedSplitGroups.Add(new OutputSplitGroup
-        {
-            Name = name,
-            Routes = snapshot
-        });
+        SavedSplitGroups.Add(new OutputSplitGroup { Name = name, Routes = snapshot });
 
         NewSplitGroupName = string.Empty;
         InfoBannerMessage = $"Saved split group '{name}' ({snapshot.Count} output{(snapshot.Count == 1 ? "" : "s")}).";
         AppendLog($"Saved split group '{name}' ({snapshot.Count} output(s)).");
-        SaveConfig();
+        ScheduleSave();
         RelayCommand.RaiseCanExecuteChanged();
     }
 
     private void LoadSplitGroup(OutputSplitGroup group, bool autoStart)
     {
         ErrorBannerMessage = null;
-        _outputSplitterEngine.StopAll();
-        OutputSplitRoutes.Clear();
-
-        int started = 0;
+        var routesToAdd = new List<OutputSplitRoute>();
         int skipped = 0;
 
         foreach (SavedOutputSplitRoute saved in group.Routes)
         {
             OutputSplitRoute? route = MaterializeSplitRoute(saved);
-            if (route is null)
-            {
-                skipped++;
-                continue;
-            }
-
-            OutputSplitRoutes.Add(route);
-            if (autoStart)
-            {
-                if (_outputSplitterEngine.StartRoute(route, out string? err))
-                    started++;
-                else if (err is not null)
-                    ErrorBannerMessage = err;
-            }
+            if (route is null) { skipped++; continue; }
+            routesToAdd.Add(route);
         }
 
-        if (autoStart)
-            AppendLog($"Started split group '{group.Name}': {started} active{(skipped > 0 ? $", {skipped} skipped" : "")}.");
-        else
-            AppendLog($"Loaded split group '{group.Name}' ({OutputSplitRoutes.Count} route(s)).");
+        OutputSplitRoutes.Clear();
+        foreach (OutputSplitRoute r in routesToAdd)
+            OutputSplitRoutes.Add(r);
 
-        SaveConfig();
+        ScheduleSave();
         OnPropertyChanged(nameof(ActiveSplitCount));
         RelayCommand.RaiseCanExecuteChanged();
+
+        _workQueue.Enqueue(() =>
+        {
+            _outputSplitterEngine.StopAll();
+            int started = 0;
+            string? lastErr = null;
+            if (autoStart)
+            {
+                foreach (OutputSplitRoute r in routesToAdd)
+                {
+                    if (_outputSplitterEngine.StartRoute(r, out string? err))
+                        started++;
+                    else if (err is not null)
+                        lastErr = err;
+                }
+            }
+
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (lastErr is not null) ErrorBannerMessage = lastErr;
+                AppendLog(autoStart
+                    ? $"Started split group '{group.Name}': {started} active{(skipped > 0 ? $", {skipped} skipped" : "")}."
+                    : $"Loaded split group '{group.Name}' ({routesToAdd.Count} route(s)).");
+                OnPropertyChanged(nameof(ActiveSplitCount));
+                RelayCommand.RaiseCanExecuteChanged();
+                TrayStateChanged?.Invoke();
+            });
+        });
     }
 
     private void DeleteSplitGroup(OutputSplitGroup group)
     {
         SavedSplitGroups.Remove(group);
         AppendLog($"Deleted split group '{group.Name}'.");
-        SaveConfig();
+        ScheduleSave();
     }
 
     private static SavedOutputSplitRoute ToSavedSplitRoute(OutputSplitRoute s) => new()
@@ -1086,31 +1580,40 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         TargetDeviceName = s.TargetDeviceName,
         Volume = s.Volume,
         IsMuted = s.IsMuted,
-        DelayMs = s.DelayMs
+        DelayMs = s.DelayMs,
+        BassDb = s.BassDb,
+        MidDb = s.MidDb,
+        TrebleDb = s.TrebleDb,
+        Balance = s.Balance
     };
 
     private void OnAppOutputDeviceChanged(AudioSessionInfo session, string? targetOutputDeviceId)
     {
         ErrorBannerMessage = null;
-        if (!_sessionService.TryRedirectApplication(session, targetOutputDeviceId, out string? error))
+        _workQueue.Enqueue(() =>
         {
-            ErrorBannerMessage = $"Failed to reroute '{session.DisplayName}': {error}";
-            // Revert displayed assignment to match actual OS state.
-            session.SetAssignedOutputSilent(null);
-            return;
-        }
+            bool ok = _sessionService.TryRedirectApplication(session, targetOutputDeviceId, out string? error);
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (!ok)
+                {
+                    ErrorBannerMessage = $"Failed to reroute '{session.DisplayName}': {error}";
+                    session.SetAssignedOutputSilent(null);
+                    return;
+                }
 
-        string destName = string.IsNullOrWhiteSpace(targetOutputDeviceId)
-            ? "System Default"
-            : OutputDevices.FirstOrDefault(d => string.Equals(d.Id, targetOutputDeviceId, StringComparison.OrdinalIgnoreCase))?.FriendlyName
-              ?? targetOutputDeviceId;
+                string destName = string.IsNullOrWhiteSpace(targetOutputDeviceId)
+                    ? "System Default"
+                    : OutputDevices.FirstOrDefault(d => string.Equals(d.Id, targetOutputDeviceId, StringComparison.OrdinalIgnoreCase))?.FriendlyName
+                      ?? targetOutputDeviceId;
 
-        InfoBannerMessage = $"Routed '{session.DisplayName}' → {destName}.";
-        AppendLog($"App route set: {session.DisplayName} (PID {session.ProcessId}) → {destName}");
+                InfoBannerMessage = $"Routed '{session.DisplayName}' → {destName}.";
+                AppendLog($"App route set: {session.DisplayName} (PID {session.ProcessId}) → {destName}");
 
-        // Refresh sessions shortly after Windows migrates the stream.
-        _sessionRefreshDebounce.Stop();
-        _sessionRefreshDebounce.Start();
+                _sessionRefreshDebounce.Stop();
+                _sessionRefreshDebounce.Start();
+            });
+        });
     }
 
     private void ResetAppRoute(AudioSessionInfo session)
@@ -1121,26 +1624,79 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private void ResetAllAppRoutes()
     {
         ErrorBannerMessage = null;
-        if (!_sessionService.TryResetAllApplicationRoutes(out string? err))
+        _workQueue.Enqueue(() =>
         {
-            ErrorBannerMessage = $"Failed to reset app routes: {err}";
-            return;
-        }
+            bool ok = _sessionService.TryResetAllApplicationRoutes(out string? err);
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (!ok)
+                {
+                    ErrorBannerMessage = $"Failed to reset app routes: {err}";
+                    return;
+                }
 
-        InfoBannerMessage = "All application audio routes reset to Windows default.";
-        AppendLog("Cleared all persisted per-application audio routes.");
-        RefreshSessions();
+                InfoBannerMessage = "All application audio routes reset to Windows default.";
+                AppendLog("Cleared all persisted per-application audio routes.");
+                RefreshSessionsAsync();
+            });
+        });
     }
 
     private void OnMeterTick()
     {
+        // Lock-free snapshots for Input Routing and Output Splitter (zero contention, silky ~30 Hz).
         _routingEngine.PollPeakMeters();
-        _outputSplitterEngine.PollPeakMeters();
+        var masterSnap = _outputSplitterEngine.PollPeakMeters();
+        MasterPeakLeft = masterSnap.MasterLeft;
+        MasterPeakRight = masterSnap.MasterRight;
+
         if (IsAppRoutingSelected)
         {
             _sessionService.PollSessionPeaks(AudioSessions);
             OnPropertyChanged(nameof(PlayingAppCount));
         }
+
+        // Poll live Windows endpoint stereo meters off the UI thread strictly while Devices tab is visible.
+        if (IsDevicesSelected && Interlocked.Exchange(ref _deviceMeterPollInFlight, 1) == 0)
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    var peaks = _endpointVolumeService.ReadStereoPeaks();
+                    _dispatcher.BeginInvoke(() =>
+                    {
+                        if (_isDisposed) return;
+                        foreach (AudioDeviceInfo dev in OutputDevices)
+                        {
+                            if (peaks.TryGetValue(dev.Id, out var p))
+                            {
+                                dev.PeakLeft = p.Left >= dev.PeakLeft ? p.Left : dev.PeakLeft * 0.78f;
+                                dev.PeakRight = p.Right >= dev.PeakRight ? p.Right : dev.PeakRight * 0.78f;
+                            }
+                        }
+                        foreach (AudioDeviceInfo dev in InputDevices)
+                        {
+                            if (peaks.TryGetValue(dev.Id, out var p))
+                            {
+                                dev.PeakLeft = p.Left >= dev.PeakLeft ? p.Left : dev.PeakLeft * 0.78f;
+                                dev.PeakRight = p.Right >= dev.PeakRight ? p.Right : dev.PeakRight * 0.78f;
+                            }
+                        }
+                    });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _deviceMeterPollInFlight, 0);
+                }
+            });
+        }
+    }
+
+    private void SetBusy(bool busy, string? text)
+    {
+        IsBusy = busy;
+        BusyText = text;
     }
 
     private void OnDevicesChangedFromCoreAudio()
@@ -1180,6 +1736,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AppendLog(message);
             OnPropertyChanged(nameof(ActiveSplitCount));
             RelayCommand.RaiseCanExecuteChanged();
+            TrayStateChanged?.Invoke();
         });
     }
 
@@ -1207,26 +1764,34 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             DeviceActivityLog.RemoveAt(DeviceActivityLog.Count - 1);
     }
 
-    private void SaveConfig()
+    private AppSettingsConfig BuildConfigSnapshot() => new()
     {
-        var config = new AppSettingsConfig
+        LatencyMs = _selectedLatencyMs,
+        FeedbackGuardEnabled = _feedbackGuardEnabled,
+        AutoAlignOutputs = _autoAlignOutputs,
+        MasterVolume = _masterVolume,
+        MasterMuted = _masterMuted,
+        SplitterMixerView = _isSplitterMixerView,
+        MinimizeToTray = _minimizeToTray,
+        VirtualHubDeviceId = _virtualHubDeviceId,
+        PreviousDefaultOutputDeviceId = _previousDefaultOutputDeviceId,
+        LastSelectedInputDeviceId = _selectedInputDevice?.Id,
+        SavedInputRoutes = ActiveRoutes.Select(r => new SavedInputRoute
         {
-            LatencyMs = _selectedLatencyMs,
-            FeedbackGuardEnabled = _feedbackGuardEnabled,
-            AutoAlignOutputs = _autoAlignOutputs,
-            LastSelectedInputDeviceId = _selectedInputDevice?.Id,
-            SavedInputRoutes = ActiveRoutes.Select(r => new SavedInputRoute
-            {
-                InputDeviceId = r.InputDeviceId,
-                OutputDeviceId = r.OutputDeviceId,
-                Volume = r.Volume,
-                IsMuted = r.IsMuted
-            }).ToList(),
-            LastSelectedSplitSourceDeviceId = _splitSourceDevice?.Id,
-            SavedOutputSplitRoutes = OutputSplitRoutes.Select(ToSavedSplitRoute).ToList(),
-            SavedOutputSplitGroups = SavedSplitGroups.ToList()
-        };
-        _persistenceService.Save(config);
+            InputDeviceId = r.InputDeviceId,
+            OutputDeviceId = r.OutputDeviceId,
+            Volume = r.Volume,
+            IsMuted = r.IsMuted
+        }).ToList(),
+        LastSelectedSplitSourceDeviceId = _splitSourceDevice?.Id,
+        SavedOutputSplitRoutes = OutputSplitRoutes.Select(ToSavedSplitRoute).ToList(),
+        SavedOutputSplitGroups = SavedSplitGroups.ToList()
+    };
+
+    private void ScheduleSave()
+    {
+        if (_isDisposed) return;
+        _persistenceService.ScheduleSave(BuildConfigSnapshot());
     }
 
     public void Dispose()
@@ -1240,15 +1805,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         _deviceService.DevicesChanged -= OnDevicesChangedFromCoreAudio;
         _deviceService.ActivityLogged -= OnActivityLogged;
+        _endpointVolumeService.EndpointVolumeChanged -= OnEndpointVolumeChangedFromCoreAudio;
         _routingEngine.RouteError -= OnRouteError;
         _routingEngine.FeedbackAutoMuted -= OnFeedbackAutoMuted;
         _outputSplitterEngine.RouteError -= OnSplitRouteError;
         _sessionService.SessionsChanged -= OnSessionsChangedFromCoreAudio;
 
-        SaveConfig();
+        _persistenceService.Save(BuildConfigSnapshot());
+        _persistenceService.Dispose();
+        _workQueue.Dispose();
         _routingEngine.Dispose();
         _outputSplitterEngine.Dispose();
         _sessionService.Dispose();
+        _endpointVolumeService.Dispose();
         _deviceService.Dispose();
     }
 }

@@ -11,16 +11,28 @@ public sealed class AudioDeviceInfo : ObservableObject
     private bool _isActive = true;
     private int _sampleRate;
     private int _channels;
+    private float _endpointVolume = 1.0f;
+    private bool _endpointMuted;
+    private float _peakLeft;
+    private float _peakRight;
+    private bool _suppressUserCallback;
 
     public required string Id { get; init; }
     public required DataFlow Flow { get; init; }
     public string ContainerId { get; init; } = string.Empty;
     public string DeviceDescription { get; init; } = string.Empty;
 
+    /// <summary>Invoked when the user adjusts the device's Windows volume slider or mute button.</summary>
+    public Action<AudioDeviceInfo>? EndpointVolumeChangedByUser { get; set; }
+
     public string FriendlyName
     {
         get => _friendlyName;
-        set => SetProperty(ref _friendlyName, value);
+        set
+        {
+            if (SetProperty(ref _friendlyName, value))
+                OnPropertyChanged(nameof(IsVirtualCable));
+        }
     }
 
     public bool IsDefaultConsole
@@ -29,7 +41,10 @@ public sealed class AudioDeviceInfo : ObservableObject
         set
         {
             if (SetProperty(ref _isDefaultConsole, value))
+            {
                 OnPropertyChanged(nameof(RoleBadge));
+                OnPropertyChanged(nameof(CanSetDefault));
+            }
         }
     }
 
@@ -42,6 +57,8 @@ public sealed class AudioDeviceInfo : ObservableObject
                 OnPropertyChanged(nameof(RoleBadge));
         }
     }
+
+    public bool CanSetDefault => !IsDefaultConsole;
 
     public bool IsActive
     {
@@ -66,6 +83,89 @@ public sealed class AudioDeviceInfo : ObservableObject
         {
             if (SetProperty(ref _channels, value))
                 OnPropertyChanged(nameof(FormatSummary));
+        }
+    }
+
+    public float EndpointVolume
+    {
+        get => _endpointVolume;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (SetProperty(ref _endpointVolume, clamped) && !_suppressUserCallback)
+                EndpointVolumeChangedByUser?.Invoke(this);
+        }
+    }
+
+    public bool EndpointMuted
+    {
+        get => _endpointMuted;
+        set
+        {
+            if (SetProperty(ref _endpointMuted, value) && !_suppressUserCallback)
+                EndpointVolumeChangedByUser?.Invoke(this);
+        }
+    }
+
+    public float PeakLeft
+    {
+        get => _peakLeft;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_peakLeft - clamped) > 0.002f || (clamped == 0f && _peakLeft != 0f))
+            {
+                _peakLeft = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public float PeakRight
+    {
+        get => _peakRight;
+        set
+        {
+            float clamped = Math.Clamp(value, 0f, 1f);
+            if (MathF.Abs(_peakRight - clamped) > 0.002f || (clamped == 0f && _peakRight != 0f))
+            {
+                _peakRight = clamped;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>Updates volume/mute from Windows Core Audio notifications without echoing back.</summary>
+    public void SetEndpointStateSilent(float volume, bool muted)
+    {
+        _suppressUserCallback = true;
+        try
+        {
+            float clamped = Math.Clamp(volume, 0f, 1f);
+            if (MathF.Abs(_endpointVolume - clamped) > 0.002f)
+            {
+                _endpointVolume = clamped;
+                OnPropertyChanged(nameof(EndpointVolume));
+            }
+            if (_endpointMuted != muted)
+            {
+                _endpointMuted = muted;
+                OnPropertyChanged(nameof(EndpointMuted));
+            }
+        }
+        finally
+        {
+            _suppressUserCallback = false;
+        }
+    }
+
+    public bool IsVirtualCable
+    {
+        get
+        {
+            if (Flow != DataFlow.Render) return false;
+            string name = FriendlyName.ToLowerInvariant();
+            return name.Contains("cable input") || name.Contains("vb-audio virtual cable") || name.Contains("cable in ");
         }
     }
 
