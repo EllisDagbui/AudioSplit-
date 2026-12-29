@@ -67,9 +67,9 @@ dotnet run --project src\AudioSplit\AudioSplit.csproj -c Release
 Because WPF apps and Inno Setup installers must be built on Windows, two ready-to-use packaging options are included:
 
 ### Option A — Zero Local Setup (GitHub Actions Cloud Build)
-Push the `AudioSplit/` folder to a GitHub repository. The included workflow at **`.github/workflows/build-windows.yml`** runs on a `windows-latest` runner with the .NET 10 SDK and Inno Setup 6, and produces downloadable artifacts containing both:
-- `Release\AudioSplit.exe` (standalone self-contained single-file `win-x64` executable)
-- `Release\AudioSplit-Setup.exe` (installer with Desktop & Start Menu shortcuts)
+Push the repository root (containing both `.github/` and `AudioSplit/`) to GitHub. The workflow at **`.github/workflows/build-windows.yml`** runs on a `windows-latest` runner with the .NET 10 SDK and Inno Setup 6 (using `working-directory: AudioSplit`), and produces downloadable artifacts containing both:
+- `AudioSplit/Release/AudioSplit.exe` (standalone self-contained single-file `win-x64` executable)
+- `AudioSplit/Release/AudioSplit-Setup.exe` (installer with Desktop & Start Menu shortcuts)
 
 ### Option B — Local Windows Build Script
 On Windows 10/11 with the .NET 10 SDK (and optionally [Inno Setup 6](https://jrsoftware.org/isinfo.php)):

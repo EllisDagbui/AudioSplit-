@@ -9,6 +9,9 @@ on:
 jobs:
   build-windows-x64:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: AudioSplit
 
     steps:
       - name: Checkout repository
@@ -46,6 +49,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: AudioSplit-win-x64-Release
+          if-no-files-found: error
           path: |
-            Release/AudioSplit.exe
-            Release/AudioSplit-Setup.exe
+            AudioSplit/Release/AudioSplit.exe
+            AudioSplit/Release/AudioSplit-Setup.exe
